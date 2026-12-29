@@ -558,6 +558,25 @@ fn idle_minutes_builds_on_the_machine_nobody_is_at_or_else_on_the_less_loaded() 
 }
 
 #[test]
+fn in_the_preferred_hours_the_loads_do_not_matter() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    let root = p.root.to_str().unwrap();
+    for (prefer, here, there, says) in [
+        ("prefer_host", "600 0", "600 9", "builds go to loop"),
+        ("prefer_here", "600 9", "600 0", "builds stay here"),
+        ("prefer_host", "600 0", "0 0", "builds stay here"), // the host alone is in use
+    ] {
+        p.config(&format!(
+            "idle_minutes = 10\n{prefer} = \"Sun-Sat 00:00-24:00\"\nssh = [\"sh\", \"-c\", {:?}]",
+            format!("MIRAKO_USAGE='{there}' exec {BIN} serve")
+        ));
+        let o = s.command(&["check", "--project", root]).env("MIRAKO_USAGE", here).output().unwrap();
+        assert!(stdout(&o).contains(says), "{prefer}, here {here}, there {there}: {}", show(&o));
+    }
+}
+
+#[test]
 fn check_reports_the_agent_version() {
     let s = Scratch::new();
     let p = s.project("app", "");

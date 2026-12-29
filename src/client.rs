@@ -512,7 +512,7 @@ impl Session {
         let mut s = Self::connect(cfg, Some(&Req::Usage))?;
         match s.recv()? {
             Resp::Usage(there) => {
-                let place = usage::place(&Usage::measure(), &there, cfg.idle_minutes, &cfg.host);
+                let place = usage::place(&Usage::measure(), &there, cfg.idle_minutes, cfg.preferred_now(), &cfg.host);
                 Ok((s, Some(place)))
             }
             Resp::Error { msg } => bail!("remote: {msg}"),

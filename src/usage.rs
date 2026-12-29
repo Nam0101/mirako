@@ -1,6 +1,8 @@
 //! `idle_minutes`: which of two paired machines a build runs on. The one nobody is at; when both
-//! are in use, or neither is, the less loaded one.
+//! are in use, or neither is, the one `prefer_host`/`prefer_here` names at this hour, or else the
+//! less loaded one.
 
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -40,9 +42,88 @@ pub struct Place {
     pub why: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Side {
+    Host,
+    Here,
+}
+
+/// `Mon-Fri 08:30-18:00`: a stretch of the day on some days of the week, in this machine's local time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hours {
+    /// from Sunday
+    days: [bool; 7],
+    /// minutes of the day, the end excluded
+    from: u32,
+    to: u32,
+}
+
+const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+impl Hours {
+    pub fn parse(text: &str) -> Result<Self> {
+        Self::parts(text).with_context(|| format!("`{text}` is not like `Mon-Fri 08:30-18:00`"))
+    }
+
+    fn parts(text: &str) -> Result<Self> {
+        let day = |d: &str| DAYS.iter().position(|n| d.eq_ignore_ascii_case(n)).context("no such day");
+        let minute = |t: &str| -> Result<u32> {
+            let (h, m) = t.split_once(':').context("a time is HH:MM")?;
+            let (h, m): (u32, u32) = (h.parse()?, m.parse()?);
+            if m > 59 || h * 60 + m > 24 * 60 {
+                bail!("no such time");
+            }
+            Ok(h * 60 + m)
+        };
+        let (on, at) = text.trim().split_once(' ').context("days, a space, times")?;
+        let (first, last) = on.split_once('-').unwrap_or((on, on));
+        let (first, last) = (day(first)?, day(last)?);
+        let (from, to) = at.trim().split_once('-').context("two times")?;
+        let (from, to) = (minute(from)?, minute(to)?);
+        if from >= to {
+            bail!("it ends before it starts");
+        }
+        let mut days = [false; 7];
+        for i in 0..=(last + 7 - first) % 7 {
+            days[(first + i) % 7] = true;
+        }
+        Ok(Hours { days, from, to })
+    }
+
+    /// `weekday` from Sunday, `minute` of the day.
+    fn contain(&self, (weekday, minute): (usize, u32)) -> bool {
+        self.days[weekday] && (self.from..self.to).contains(&minute)
+    }
+
+    pub fn now(&self) -> bool {
+        local_time().is_some_and(|t| self.contain(t))
+    }
+}
+
+/// The weekday from Sunday and the minute of the day.
+#[cfg(unix)]
+fn local_time() -> Option<(usize, u32)> {
+    // SAFETY: `time` takes a null pointer, `localtime_r` fills the zeroed struct or returns null
+    let tm = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return None;
+        }
+        tm
+    };
+    Some((tm.tm_wday as usize, (tm.tm_hour * 60 + tm.tm_min) as u32))
+}
+
+/// Not read on Windows: no hours apply there.
+#[cfg(not(unix))]
+fn local_time() -> Option<(usize, u32)> {
+    None
+}
+
 /// The rule, for a build started on the machine `here` whose host is `there`. A client that cannot
 /// tell whether it is in use counts as in use, a host as idle: the build goes to the host.
-pub fn place(here: &Usage, there: &Usage, idle_minutes: u32, host: &str) -> Place {
+pub fn place(here: &Usage, there: &Usage, idle_minutes: u32, prefer: Option<Side>, host: &str) -> Place {
     let limit = Duration::from_secs(u64::from(idle_minutes) * 60);
     let used_here = here.idle.is_none_or(|i| i < limit);
     let used_there = there.idle.is_some_and(|i| i < limit);
@@ -62,6 +143,13 @@ pub fn place(here: &Usage, there: &Usage, idle_minutes: u32, host: &str) -> Plac
     } else {
         "neither machine is in use"
     };
+    if let Some(side) = prefer {
+        let name = if side == Side::Here { "this machine" } else { host };
+        return Place {
+            here: side == Side::Here,
+            why: format!("{both}, and {name} is preferred at this hour"),
+        };
+    }
     match (here.load, there.load) {
         // a tie saves the sync
         (Some(h), Some(t)) => Place {
@@ -123,14 +211,14 @@ mod tests {
 
     /// Whether the build stays here.
     fn here(here: Usage, there: Usage) -> bool {
-        place(&here, &there, 10, "m4").here
+        place(&here, &there, 10, None, "m4").here
     }
 
     #[test]
     fn the_machine_nobody_is_at_builds_however_loaded_it_is() {
         assert!(!here(usage(9, 0.0), usage(10, 5.0)));
         assert!(here(usage(10, 5.0), usage(9, 0.0)));
-        let why = place(&usage(10, 5.0), &usage(9, 0.0), 10, "m4").why;
+        let why = place(&usage(10, 5.0), &usage(9, 0.0), 10, None, "m4").why;
         assert_eq!(why, "m4 is in use and this machine is not");
     }
 
@@ -141,7 +229,7 @@ mod tests {
             assert!(here(usage(idle, 0.5), usage(idle, 1.5)));
             assert!(here(usage(idle, 0.5), usage(idle, 0.5)), "a tie saves the sync");
         }
-        let why = place(&usage(0, 0.5), &usage(0, 1.5), 10, "m4").why;
+        let why = place(&usage(0, 0.5), &usage(0, 1.5), 10, None, "m4").why;
         assert_eq!(why, "both machines are in use, load per core 0.50 here and 1.50 on m4");
     }
 
@@ -152,6 +240,49 @@ mod tests {
         assert!(!here(usage(30, 0.5), usage(None, None)));
         // its load still counts next to an idle client's
         assert!(here(usage(30, 0.5), usage(None, 1.0)));
+    }
+
+    #[test]
+    fn a_preferred_side_beats_the_loads_and_not_the_machine_in_use() {
+        for idle in [0, 30] {
+            let (free, busy) = (usage(idle, 0.0), usage(idle, 9.0));
+            assert!(!place(&free, &busy, 10, Some(Side::Host), "m4").here);
+            assert!(place(&busy, &free, 10, Some(Side::Here), "m4").here);
+        }
+        assert!(place(&usage(30, 1.0), &usage(0, 1.0), 10, Some(Side::Host), "m4").here);
+        assert!(!place(&usage(0, 1.0), &usage(30, 1.0), 10, Some(Side::Here), "m4").here);
+        let why = place(&usage(30, 0.0), &usage(30, 9.0), 10, Some(Side::Host), "m4").why;
+        assert_eq!(why, "neither machine is in use, and m4 is preferred at this hour");
+    }
+
+    #[test]
+    fn hours_hold_from_their_first_minute_to_the_one_before_their_last() {
+        let office = Hours::parse("Mon-Fri 08:30-18:00").unwrap();
+        let at = |day, h: u32, m: u32| office.contain((day, h * 60 + m));
+        assert!(!at(1, 8, 29) && at(1, 8, 30) && at(3, 12, 0) && at(5, 17, 59) && !at(5, 18, 0));
+        assert!(!at(6, 12, 0) && !at(0, 12, 0), "the weekend");
+        // around the end of the week, one day, the whole day
+        let days = |t: &str| Hours::parse(t).unwrap().days;
+        assert_eq!(days("sat-mon 0:00-1:00"), [true, true, false, false, false, false, true]);
+        assert_eq!(days("Wed 9:00-10:00"), [false, false, false, true, false, false, false]);
+        assert!(Hours::parse("Sun-Sat 00:00-24:00").unwrap().now() == cfg!(unix));
+    }
+
+    #[test]
+    fn hours_that_cannot_be_read_are_an_error_quoting_them() {
+        for bad in [
+            "",
+            "Mon-Fri",
+            "08:30-18:00",
+            "Mon-Fry 08:30-18:00",
+            "Mon 18:00-08:30",
+            "Mon 9-18",
+            "Mon 08:60-18:00",
+            "Mon 08:00-24:01",
+        ] {
+            let e = format!("{:#}", Hours::parse(bad).unwrap_err());
+            assert!(e.contains(&format!("`{bad}`")), "{e}");
+        }
     }
 
     #[test]
