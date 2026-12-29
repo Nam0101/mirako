@@ -510,18 +510,19 @@ fn fallback_runs_locally_when_the_host_is_unreachable() {
 
 /// `MIRAKO_USAGE` is `<idle seconds> <load per core>`: the client's in its environment, the host's in the loopback "ssh".
 #[test]
-fn idle_minutes_builds_on_the_machine_nobody_is_at_and_between_two_on_the_less_loaded() {
+fn idle_minutes_builds_on_the_machine_nobody_is_at_or_else_on_the_less_loaded() {
     let s = Scratch::new();
     let p = s.project("app", "");
     p.write("src/a.txt", b"a");
     let root = p.root.to_str().unwrap();
     for (here, there, remote) in [
-        ("0 9", "0 0", true),      // in use here: goes, whatever the host is doing
-        ("599 0", "9999 9", true), // still in use a second before the limit
-        ("600 9", "599 0", false), // idle here, in use there
-        ("600 2", "600 1", true),  // both idle, the host less loaded
-        ("600 1", "600 2", false), // both idle, this one less loaded
-        ("600 1", "600 1", false), // a tie saves the sync
+        ("599 0", "600 9", true),  // in use here only, a second before the limit
+        ("600 9", "599 0", false), // in use there only
+        ("600 2", "600 1", true),  // neither in use: the less loaded one
+        ("600 1", "600 2", false),
+        ("0 2", "0 1", true), // both in use: the less loaded one
+        ("0 1", "0 2", false),
+        ("0 1", "0 1", false), // a tie saves the sync
     ] {
         p.config(&format!(
             "idle_minutes = 10\nssh = [\"sh\", \"-c\", {:?}]",

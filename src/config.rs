@@ -36,8 +36,8 @@ pub struct Config {
     pub remote_bin: String,
     pub ssh: Vec<String>,
     pub fallback: bool,
-    /// this machine without input for this long keeps its builds, unless the host is idle too and less
-    /// loaded (`usage`); 0 = every build goes to the host
+    /// a machine without input for this long is not in use, and builds run on the one of the two that
+    /// is not, or on the less loaded one (`usage`); 0 = every build goes to the host
     pub idle_minutes: u32,
     pub exclude_local: Vec<String>,
     pub exclude_remote: Vec<String>,
@@ -220,7 +220,7 @@ host = "m4"                      # ssh host or ~/.ssh/config alias
 remote_folder = "~/mirako"       # one sub-folder per project on the remote
 remote_bin = "~/.local/bin/mirako"
 fallback = true                  # run locally when the host is unreachable
-# idle_minutes = 10              # two machines that build for each other: one nobody has touched for this long keeps its builds, unless the other is idle too and less loaded
+# idle_minutes = 10              # two machines that build for each other: a build runs on the one nobody has touched for this long, or on the less loaded one when that is both or neither
 gc_days = 7                      # remove a project's remote copy unused for this long (Gradle's caches there too); 0 = never
 # gc_after_pull = ["build/intermediates", "build/tmp"]   # deleted on the remote after every pull: saves disk, costs a clean build next time
 # shim_check = false             # Gradle shim: skip the ~0.1 s handshake before each build (a dead host then fails, or falls back, inside `mirako run`)

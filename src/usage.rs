@@ -1,5 +1,5 @@
-//! `idle_minutes`: which of two paired machines a build runs on. The one somebody sits at hands
-//! its builds to the other; an idle one keeps them, unless the other is idle too and less loaded.
+//! `idle_minutes`: which of two paired machines a build runs on. The one nobody is at; when both
+//! are in use, or neither is, the less loaded one.
 
 use serde::{Deserialize, Serialize};
 use std::process::{Command, Stdio};
@@ -31,34 +31,47 @@ impl Usage {
             load: load_per_core(),
         }
     }
-
-    fn in_use(&self, idle_minutes: u32) -> bool {
-        self.idle.is_some_and(|i| i < limit(idle_minutes))
-    }
 }
 
-fn limit(idle_minutes: u32) -> Duration {
-    Duration::from_secs(u64::from(idle_minutes) * 60)
+/// Where a build of this machine runs, and why.
+#[derive(Debug, PartialEq)]
+pub struct Place {
+    pub here: bool,
+    pub why: String,
 }
 
-/// This machine's usage when nobody is at it, so the host has to be asked before a build leaves.
-/// `None`: the build goes to the host, because somebody is here, that cannot be told, or the rule is off (0).
-pub fn idle_here(idle_minutes: u32) -> Option<Usage> {
-    if idle_minutes == 0 {
-        return None;
+/// The rule, for a build started on the machine `here` whose host is `there`. A client that cannot
+/// tell whether it is in use counts as in use, a host as idle: the build goes to the host.
+pub fn place(here: &Usage, there: &Usage, idle_minutes: u32, host: &str) -> Place {
+    let limit = Duration::from_secs(u64::from(idle_minutes) * 60);
+    let used_here = here.idle.is_none_or(|i| i < limit);
+    let used_there = there.idle.is_some_and(|i| i < limit);
+    if used_here != used_there {
+        let (used, free) = if used_here {
+            ("this machine", host)
+        } else {
+            (host, "this machine")
+        };
+        return Place {
+            here: used_there,
+            why: format!("{used} is in use and {free} is not"),
+        };
     }
-    let here = Usage::measure();
-    here.idle.is_some_and(|i| i >= limit(idle_minutes)).then_some(here)
-}
-
-/// Why a build of this idle machine stays on it, as the end of a sentence about the host; `None`: it goes there.
-pub fn stays(here: &Usage, there: &Usage, idle_minutes: u32) -> Option<String> {
-    if there.in_use(idle_minutes) {
-        return Some("is in use".into());
-    }
+    let both = if used_here {
+        "both machines are in use"
+    } else {
+        "neither machine is in use"
+    };
     match (here.load, there.load) {
-        (Some(h), Some(t)) if t >= h => Some(format!("is no less loaded ({t:.2} per core, {h:.2} here)")),
-        _ => None,
+        // a tie saves the sync
+        (Some(h), Some(t)) => Place {
+            here: t >= h,
+            why: format!("{both}, load per core {h:.2} here and {t:.2} on {host}"),
+        },
+        _ => Place {
+            here: false,
+            why: format!("{both}, and their loads cannot be compared"),
+        },
     }
 }
 
@@ -108,26 +121,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_host_in_use_gets_no_build_however_idle_its_cores_are() {
-        assert_eq!(stays(&usage(30, 5.0), &usage(9, 0.0), 10).unwrap(), "is in use");
+    /// Whether the build stays here.
+    fn here(here: Usage, there: Usage) -> bool {
+        place(&here, &there, 10, "m4").here
     }
 
     #[test]
-    fn between_two_idle_machines_the_less_loaded_one_builds() {
-        assert_eq!(stays(&usage(30, 1.5), &usage(10, 0.5), 10), None);
-        assert!(stays(&usage(30, 0.5), &usage(10, 1.5), 10)
-            .unwrap()
-            .contains("1.50 per core, 0.50 here"));
-        // a tie saves the sync
-        assert!(stays(&usage(30, 0.5), &usage(30, 0.5), 10).is_some());
+    fn the_machine_nobody_is_at_builds_however_loaded_it_is() {
+        assert!(!here(usage(9, 0.0), usage(10, 5.0)));
+        assert!(here(usage(10, 5.0), usage(9, 0.0)));
+        let why = place(&usage(10, 5.0), &usage(9, 0.0), 10, "m4").why;
+        assert_eq!(why, "m4 is in use and this machine is not");
     }
 
     #[test]
-    fn a_host_that_cannot_measure_itself_gets_the_build() {
-        assert_eq!(stays(&usage(30, 0.5), &usage(None, None), 10), None);
-        assert_eq!(stays(&usage(30, 0.5), &usage(30, None), 10), None);
-        assert!(stays(&usage(30, 0.5), &usage(None, 1.0), 10).is_some());
+    fn between_two_idle_or_two_used_machines_the_less_loaded_one_builds() {
+        for idle in [0, 30] {
+            assert!(!here(usage(idle, 1.5), usage(idle, 0.5)));
+            assert!(here(usage(idle, 0.5), usage(idle, 1.5)));
+            assert!(here(usage(idle, 0.5), usage(idle, 0.5)), "a tie saves the sync");
+        }
+        let why = place(&usage(0, 0.5), &usage(0, 1.5), 10, "m4").why;
+        assert_eq!(why, "both machines are in use, load per core 0.50 here and 1.50 on m4");
+    }
+
+    #[test]
+    fn what_cannot_be_measured_sends_the_build_to_the_host() {
+        assert!(!here(usage(None, 0.5), usage(None, 1.5)), "a Linux client and host");
+        assert!(!here(usage(30, 0.5), usage(30, None)));
+        assert!(!here(usage(30, 0.5), usage(None, None)));
+        // its load still counts next to an idle client's
+        assert!(here(usage(30, 0.5), usage(None, 1.0)));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::proto::{self, read_frame, write_frame, Chunk, DeltaChunk, Entry, GcRe
 use crate::rewrite::LineRewriter;
 use crate::server::{program_in, read_full};
 use crate::shim;
-use crate::usage::{self, Usage};
+use crate::usage::{self, Place, Usage};
 use crate::xfer::Inbox;
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -504,9 +504,17 @@ impl Session {
         }
     }
 
-    fn usage(&mut self) -> Result<Usage> {
-        match self.call(&Req::Usage)? {
-            Resp::Usage(u) => Ok(u),
+    /// `connect`, and with `idle_minutes` where a build runs: the question rides with the `Hello`.
+    fn connect_placed(cfg: &Config) -> Result<(Self, Option<Place>)> {
+        if cfg.idle_minutes == 0 {
+            return Ok((Self::connect(cfg, None)?, None));
+        }
+        let mut s = Self::connect(cfg, Some(&Req::Usage))?;
+        match s.recv()? {
+            Resp::Usage(there) => {
+                let place = usage::place(&Usage::measure(), &there, cfg.idle_minutes, &cfg.host);
+                Ok((s, Some(place)))
+            }
             Resp::Error { msg } => bail!("remote: {msg}"),
             other => bail!("unexpected reply {other:?}"),
         }
@@ -766,10 +774,15 @@ pub fn run(root: &Path, cfg: &Config, cmd: &[String], opts: &RunOptions) -> Resu
         dir: remote_dir.clone(),
         exclude: push_excludes.clone(),
     });
-    // nobody at this machine: the host is asked how busy it is before it gets anything to do
-    let idle = if cmd.is_empty() { None } else { usage::idle_here(cfg.idle_minutes) };
     let connecting = Instant::now();
-    let mut session = match Session::connect(cfg, first.as_ref().filter(|_| idle.is_none())) {
+    // with `idle_minutes` a build is placed before the host gets anything to do
+    let placed = cfg.idle_minutes > 0 && !cmd.is_empty();
+    let connected = if placed {
+        Session::connect_placed(cfg)
+    } else {
+        Session::connect(cfg, first.as_ref()).map(|s| (s, None))
+    };
+    let (mut session, place) = match connected {
         Ok(s) => s,
         Err(e) if cfg.fallback && !cmd.is_empty() => {
             eprintln!("mirako: {e:#}");
@@ -780,9 +793,9 @@ pub fn run(root: &Path, cfg: &Config, cmd: &[String], opts: &RunOptions) -> Resu
         }
         Err(e) => return Err(e),
     };
-    if let Some(here) = idle {
-        if let Some(why) = usage::stays(&here, &session.usage()?, cfg.idle_minutes) {
-            eprintln!("mirako: nobody is at this machine and {} {why}: running locally", cfg.host);
+    if let Some(place) = place {
+        if place.here {
+            eprintln!("mirako: {}: running locally", place.why);
             session.close();
             drop(lock);
             return run_local(root, cmd);
@@ -983,29 +996,23 @@ fn refresh_shim() {
 /// also fails when `idle_minutes` keeps the build here; without it that rule's answer is printed.
 pub fn check(cfg: &Config, for_build: bool) -> Result<()> {
     refresh_shim();
-    let idle = usage::idle_here(cfg.idle_minutes);
-    let mut s = Session::connect(cfg, None)?;
+    let (s, place) = Session::connect_placed(cfg)?;
     let os = s.remote_os.clone();
-    let stays = match &idle {
-        Some(here) => usage::stays(here, &s.usage()?, cfg.idle_minutes),
-        None => None,
-    };
     s.close();
     println!("mirako {}: {} ok ({os})", proto::VERSION, cfg.host);
-    if for_build {
-        if stays.is_some() {
-            // no figures: Gradle keeps this text with a configuration cache entry, which is reused while it stays the same
-            bail!("nobody is at this machine and {} is in use or no less loaded", cfg.host);
-        }
-    } else if cfg.idle_minutes > 0 {
-        match (idle, stays) {
-            (None, _) => println!("builds go to {}: this machine is in use", cfg.host),
-            (_, Some(why)) => println!("builds stay here: nobody is at this machine and {} {why}", cfg.host),
-            (_, None) => println!(
-                "builds go to {}: nobody is at this machine and {} is less loaded",
-                cfg.host, cfg.host
-            ),
-        }
+    match place {
+        // no reason given: Gradle keeps this text with a configuration cache entry, which is reused while it stays the same
+        Some(p) if for_build && p.here => bail!("`idle_minutes` keeps this build here (`mirako check` says why)"),
+        Some(p) if !for_build => println!(
+            "builds {}: {}",
+            if p.here {
+                "stay here".into()
+            } else {
+                format!("go to {}", cfg.host)
+            },
+            p.why
+        ),
+        _ => {}
     }
     Ok(())
 }

@@ -51,5 +51,5 @@ _Avoid_: plugin, hook
 Running the command on the client because the host cannot be reached.
 
 **Idle machine**:
-One without keyboard or mouse input for `idle_minutes`. Its builds stay on it, unless the host is idle too and less loaded.
+One without keyboard or mouse input for `idle_minutes`. Of two machines that build for each other, the idle one takes the builds.
 _Avoid_: free machine (its cores may be busy)

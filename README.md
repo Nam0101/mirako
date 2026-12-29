@@ -127,7 +127,7 @@ host = "m4"                      # ssh host or ~/.ssh/config alias
 remote_folder = "~/mirako"       # one sub-folder per project on the remote
 remote_bin = "~/.local/bin/mirako"
 fallback = true                  # run locally when the host is unreachable
-# idle_minutes = 10              # two machines that build for each other: one nobody has touched for this long keeps its builds, unless the other is idle too and less loaded
+# idle_minutes = 10              # two machines that build for each other: a build runs on the one nobody has touched for this long, or on the less loaded one when that is both or neither
 gc_days = 7                      # remove a project's remote copy unused for this long (Gradle's caches there too); 0 = never
 # gc_after_pull = ["build/intermediates", "build/tmp"]   # deleted on the remote after every pull: saves disk, costs a clean build next time
 # shim_check = false             # Gradle shim: skip the ~0.1 s handshake before each build (a dead host then fails, or falls back, inside `mirako run`)
@@ -272,11 +272,10 @@ You sit at one of two machines at a time, and the other one is free. Point each 
 (`host`), install the Gradle shim on both, and set `idle_minutes = 10` in both global configs.
 Nothing has to be switched when you move:
 
-| somebody used this machine in the last 10 minutes | the host | the build runs |
-|---|---|---|
-| yes | any | on the host |
-| no | in use | here |
-| no | idle too | on the one with the lower 1-minute load average per core; here on a tie |
+| used in the last 10 minutes | the build runs |
+|---|---|
+| one of the two | on the other |
+| both, or neither | on the one with the lower 1-minute load average per core; where it was started on a tie |
 
 - It holds for `./gradlew` through the shim and for `mirako run`, each time one starts: a build
   that is running does not move. `mirako run --host …` always goes to that host.
