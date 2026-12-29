@@ -56,6 +56,9 @@ enum Cmd {
         project: Option<PathBuf>,
         #[arg(long)]
         host: Option<String>,
+        /// fail too when `idle_minutes` keeps a build on this machine (passed by the Gradle shim)
+        #[arg(long)]
+        for_build: bool,
     },
     /// copy this binary to the remote (`remote_bin`, default ~/.local/bin/mirako)
     RemoteInstall {
@@ -205,9 +208,9 @@ fn real_main() -> Result<i32> {
                 },
             )
         }
-        Some(Cmd::Check { project, host }) => {
+        Some(Cmd::Check { project, host, for_build }) => {
             let (_root, cfg) = load(project.as_ref(), host.as_deref())?;
-            client::check(&cfg)?;
+            client::check(&cfg, for_build)?;
             Ok(0)
         }
         Some(Cmd::RemoteInstall { project, host }) => {

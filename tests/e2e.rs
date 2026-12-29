@@ -105,6 +105,7 @@ impl Scratch {
             .env_remove("XDG_CACHE_HOME")
             .env_remove("MIRAKO_LOCAL")
             .env_remove("MIRAKO_REMOTE")
+            .env_remove("MIRAKO_USAGE")
             .env_remove("PWD");
         cmd
     }
@@ -505,6 +506,74 @@ fn fallback_runs_locally_when_the_host_is_unreachable() {
     assert_eq!(o.status.code(), Some(2), "{}", show(&o));
     assert!(stderr(&o).contains("no answer from"), "{}", show(&o));
     assert!(!stdout(&o).contains("local=1"), "{}", show(&o));
+}
+
+/// `MIRAKO_USAGE` is `<idle seconds> <load per core>`: the client's in its environment, the host's in the loopback "ssh".
+#[test]
+fn idle_minutes_builds_on_the_machine_nobody_is_at_or_else_on_the_less_loaded() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    p.write("src/a.txt", b"a");
+    let root = p.root.to_str().unwrap();
+    for (here, there, remote) in [
+        ("599 0", "600 9", true),  // in use here only, a second before the limit
+        ("600 9", "599 0", false), // in use there only
+        ("600 2", "600 1", true),  // neither in use: the less loaded one
+        ("600 1", "600 2", false),
+        ("0 2", "0 1", true), // both in use: the less loaded one
+        ("0 1", "0 2", false),
+        ("0 1", "0 1", false), // a tie saves the sync
+    ] {
+        p.config(&format!(
+            "idle_minutes = 10\nssh = [\"sh\", \"-c\", {:?}]",
+            format!("MIRAKO_USAGE='{there}' exec {BIN} serve")
+        ));
+        let mirako = |args: &[&str]| s.command(args).env("MIRAKO_USAGE", here).output().unwrap();
+        let case = format!("here {here}, there {there}");
+
+        let _ = fs::remove_dir_all(&p.remote);
+        let o = mirako(&[
+            "run",
+            "--project",
+            root,
+            "--",
+            "sh",
+            "-c",
+            "echo local=$MIRAKO_LOCAL remote=$MIRAKO_REMOTE",
+        ]);
+        assert_eq!(o.status.code(), Some(0), "{case}: {}", show(&o));
+        let ran = if remote { "local= remote=1\n" } else { "local=1 remote=\n" };
+        assert!(stdout(&o).contains(ran), "{case}: {}", show(&o));
+        assert_eq!(stderr(&o).contains("running locally"), !remote, "{case}: {}", show(&o));
+        // a build that stays here leaves nothing on the host
+        assert_eq!(p.remote.join("src/a.txt").exists(), remote, "{case}");
+
+        let o = mirako(&["check", "--for-build", "--project", root]);
+        assert_eq!(o.status.success(), remote, "{case}: {}", show(&o));
+        let o = mirako(&["check", "--project", root]);
+        assert_eq!(o.status.code(), Some(0), "{case}: {}", show(&o));
+        let says = if remote { "builds go to loop" } else { "builds stay here" };
+        assert!(stdout(&o).contains(says), "{case}: {}", show(&o));
+    }
+}
+
+#[test]
+fn in_the_preferred_hours_the_loads_do_not_matter() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    let root = p.root.to_str().unwrap();
+    for (prefer, here, there, says) in [
+        ("prefer_host", "600 0", "600 9", "builds go to loop"),
+        ("prefer_here", "600 9", "600 0", "builds stay here"),
+        ("prefer_host", "600 0", "0 0", "builds stay here"), // the host alone is in use
+    ] {
+        p.config(&format!(
+            "idle_minutes = 10\n{prefer} = \"Sun-Sat 00:00-24:00\"\nssh = [\"sh\", \"-c\", {:?}]",
+            format!("MIRAKO_USAGE='{there}' exec {BIN} serve")
+        ));
+        let o = s.command(&["check", "--project", root]).env("MIRAKO_USAGE", here).output().unwrap();
+        assert!(stdout(&o).contains(says), "{prefer}, here {here}, there {there}: {}", show(&o));
+    }
 }
 
 #[test]

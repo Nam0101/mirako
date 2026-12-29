@@ -10,6 +10,7 @@ use crate::proto::{self, read_frame, write_frame, Chunk, DeltaChunk, Entry, GcRe
 use crate::rewrite::LineRewriter;
 use crate::server::{program_in, read_full};
 use crate::shim;
+use crate::usage::{self, Place, Usage};
 use crate::xfer::Inbox;
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -503,6 +504,22 @@ impl Session {
         }
     }
 
+    /// `connect`, and with `idle_minutes` where a build runs: the question rides with the `Hello`.
+    fn connect_placed(cfg: &Config) -> Result<(Self, Option<Place>)> {
+        if cfg.idle_minutes == 0 {
+            return Ok((Self::connect(cfg, None)?, None));
+        }
+        let mut s = Self::connect(cfg, Some(&Req::Usage))?;
+        match s.recv()? {
+            Resp::Usage(there) => {
+                let place = usage::place(&Usage::measure(), &there, cfg.idle_minutes, cfg.preferred_now(), &cfg.host);
+                Ok((s, Some(place)))
+            }
+            Resp::Error { msg } => bail!("remote: {msg}"),
+            other => bail!("unexpected reply {other:?}"),
+        }
+    }
+
     pub fn close(mut self) {
         let _ = self.send(&Req::Bye);
         let _ = self.writer.flush();
@@ -758,7 +775,14 @@ pub fn run(root: &Path, cfg: &Config, cmd: &[String], opts: &RunOptions) -> Resu
         exclude: push_excludes.clone(),
     });
     let connecting = Instant::now();
-    let mut session = match Session::connect(cfg, first.as_ref()) {
+    // with `idle_minutes` a build is placed before the host gets anything to do
+    let placed = cfg.idle_minutes > 0 && !cmd.is_empty();
+    let connected = if placed {
+        Session::connect_placed(cfg)
+    } else {
+        Session::connect(cfg, first.as_ref()).map(|s| (s, None))
+    };
+    let (mut session, place) = match connected {
         Ok(s) => s,
         Err(e) if cfg.fallback && !cmd.is_empty() => {
             eprintln!("mirako: {e:#}");
@@ -769,6 +793,18 @@ pub fn run(root: &Path, cfg: &Config, cmd: &[String], opts: &RunOptions) -> Resu
         }
         Err(e) => return Err(e),
     };
+    if let Some(place) = place {
+        if place.here {
+            eprintln!("mirako: {}: running locally", place.why);
+            session.close();
+            drop(lock);
+            return run_local(root, cmd);
+        }
+        if let Some(req) = &first {
+            session.send(req)?;
+            session.writer.flush()?;
+        }
+    }
     session.quiet = opts.quiet;
     let say = |s: String| {
         if !opts.quiet {
@@ -956,13 +992,28 @@ fn refresh_shim() {
     }
 }
 
-/// Quick reachability + version handshake; used by the Gradle shim before hijacking a build.
-pub fn check(cfg: &Config) -> Result<()> {
+/// Quick reachability + version handshake. `for_build` (the Gradle shim, before hijacking a build)
+/// also fails when `idle_minutes` keeps the build here; without it that rule's answer is printed.
+pub fn check(cfg: &Config, for_build: bool) -> Result<()> {
     refresh_shim();
-    let s = Session::connect(cfg, None)?;
+    let (s, place) = Session::connect_placed(cfg)?;
     let os = s.remote_os.clone();
     s.close();
     println!("mirako {}: {} ok ({os})", proto::VERSION, cfg.host);
+    match place {
+        // no reason given: Gradle keeps this text with a configuration cache entry, which is reused while it stays the same
+        Some(p) if for_build && p.here => bail!("`idle_minutes` keeps this build here (`mirako check` says why)"),
+        Some(p) if !for_build => println!(
+            "builds {}: {}",
+            if p.here {
+                "stay here".into()
+            } else {
+                format!("go to {}", cfg.host)
+            },
+            p.why
+        ),
+        _ => {}
+    }
     Ok(())
 }
 

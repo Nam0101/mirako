@@ -127,6 +127,8 @@ host = "m4"                      # ssh host or ~/.ssh/config alias
 remote_folder = "~/mirako"       # one sub-folder per project on the remote
 remote_bin = "~/.local/bin/mirako"
 fallback = true                  # run locally when the host is unreachable
+# idle_minutes = 10              # two machines that build for each other: a build runs on the one nobody has touched for this long, or on the less loaded one when that is both or neither
+# prefer_host = "Mon-Fri 08:30-18:00"   # with idle_minutes: in these hours "both or neither" goes to the host, whatever the loads; `prefer_here` keeps it here
 gc_days = 7                      # remove a project's remote copy unused for this long (Gradle's caches there too); 0 = never
 # gc_after_pull = ["build/intermediates", "build/tmp"]   # deleted on the remote after every pull: saves disk, costs a clean build next time
 # shim_check = false             # Gradle shim: skip the ~0.1 s handshake before each build (a dead host then fails, or falls back, inside `mirako run`)
@@ -258,10 +260,32 @@ finishes.
 - host unreachable: the build simply runs locally. The script asks `mirako check` first (one
   handshake, ~0.1 s); `shim_check = false` in the global config skips that, and a dead host then
   fails the build, or with `fallback = true` runs it locally inside `mirako run`
+- two machines that build for each other, and `idle_minutes` keeps this one's builds here (see
+  [Two machines](#two-machines)): the build runs locally. The same `mirako check` answers that
 - the script follows the binary: `mirako run`/`check` rewrite it when this binary's copy of it
   is out of date (after a `cargo install`, or a `shim_check` change); a mirako started from
   another path never touches it
 - back to local builds for good: delete `~/.gradle/init.d/mirako.gradle`
+
+## Two machines
+
+You sit at one of two machines at a time, and the other one is free. Point each at the other
+(`host`), install the Gradle shim on both, and set `idle_minutes = 10` in both global configs.
+Nothing has to be switched when you move:
+
+| used in the last 10 minutes | the build runs |
+|---|---|
+| one of the two | on the other |
+| both, or neither | on the one preferred at this hour; without one, on the one with the lower 1-minute load average per core (where it was started on a tie) |
+
+- It holds for `./gradlew` through the shim and for `mirako run`, each time one starts: a build
+  that is running does not move. `mirako run --host …` always goes to that host.
+- "Used" is a key press, a click or a mouse move, read from macOS (`HIDIdleTime`). An ssh session
+  is not one. Linux and Windows do not tell: there, a client counts as in use and a host as idle.
+- The preferred one is per machine, in its local time: `prefer_host = "Mon-Fri 08:30-18:00"` on one
+  and `prefer_here = "Mon-Fri 08:30-18:00"` on the other name the same machine for office hours, so
+  a lunch break does not bring builds to the desk you come back to. Not read on Windows.
+- `mirako check` says where a build would go now, and why.
 
 ## How it works
 

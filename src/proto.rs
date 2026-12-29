@@ -8,6 +8,7 @@
 //! `Pull` (its manifest of the download scope plus block signatures) while the command runs, so
 //! the agent streams the outputs the moment it exits.
 
+use crate::usage::Usage;
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::cell::RefCell;
@@ -168,6 +169,8 @@ pub enum Req {
     /// Housekeeping on the host; answered with `Gc`.
     Gc(GcReq),
     Bye,
+    /// Whether somebody is at the host and how loaded it is; answered with `Usage`.
+    Usage,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -205,6 +208,7 @@ pub enum Resp {
     Error {
         msg: String,
     },
+    Usage(Usage),
 }
 
 thread_local! {

@@ -1,5 +1,6 @@
 //! `~/.config/mirako/config.toml` (global) overlaid by `<project>/mirako.toml`.
 
+use crate::usage::{Hours, Side};
 use crate::xfer::canonical;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -14,6 +15,9 @@ pub struct FileConfig {
     pub remote_bin: Option<String>,
     pub ssh: Option<Vec<String>>,
     pub fallback: Option<bool>,
+    pub idle_minutes: Option<u32>,
+    pub prefer_host: Option<String>,
+    pub prefer_here: Option<String>,
     pub exclude_local: Option<Vec<String>>,
     pub exclude_remote: Option<Vec<String>>,
     pub exclude_common: Option<Vec<String>>,
@@ -35,6 +39,13 @@ pub struct Config {
     pub remote_bin: String,
     pub ssh: Vec<String>,
     pub fallback: bool,
+    /// a machine without input for this long is not in use, and builds run on the one of the two that
+    /// is not, or on the less loaded one (`usage`); 0 = every build goes to the host
+    pub idle_minutes: u32,
+    /// when `idle_minutes` finds both machines in the same state, builds go to the host in these hours
+    pub prefer_host: Option<Hours>,
+    /// … and stay here in these
+    pub prefer_here: Option<Hours>,
     pub exclude_local: Vec<String>,
     pub exclude_remote: Vec<String>,
     pub exclude_common: Vec<String>,
@@ -101,6 +112,12 @@ impl Config {
             v.extend(eb.unwrap_or_default());
             v
         };
+        let hours = |key: &str, a: &Option<String>, b: &Option<String>| {
+            b.as_ref()
+                .or(a.as_ref())
+                .map(|t| Hours::parse(t).with_context(|| format!("`{key}`")))
+                .transpose()
+        };
         let host = host_override.map(str::to_string).or_else(|| pick(g.host.clone(), p.host.clone()));
         let Some(host) = host else {
             bail!(
@@ -115,6 +132,14 @@ impl Config {
             remote_bin: pick(g.remote_bin.clone(), p.remote_bin.clone()).unwrap_or_else(|| "~/.local/bin/mirako".into()),
             ssh: p.ssh.clone().or(g.ssh.clone()).unwrap_or_else(|| vec!["ssh".into()]),
             fallback: p.fallback.or(g.fallback).unwrap_or(false),
+            // `--host` names where the build goes
+            idle_minutes: if host_override.is_some() {
+                0
+            } else {
+                p.idle_minutes.or(g.idle_minutes).unwrap_or(0)
+            },
+            prefer_host: hours("prefer_host", &g.prefer_host, &p.prefer_host)?,
+            prefer_here: hours("prefer_here", &g.prefer_here, &p.prefer_here)?,
             exclude_local: list(
                 DEFAULT_EXCLUDE_LOCAL,
                 g.exclude_local.clone(),
@@ -140,6 +165,15 @@ impl Config {
             gc_after_pull: p.gc_after_pull.clone().or(g.gc_after_pull.clone()).unwrap_or_default(),
             env: p.env.clone().or(g.env.clone()).unwrap_or_default(),
         })
+    }
+
+    pub fn preferred_now(&self) -> Option<Side> {
+        let now = |h: &Option<Hours>| h.as_ref().is_some_and(Hours::now);
+        if now(&self.prefer_host) {
+            Some(Side::Host)
+        } else {
+            now(&self.prefer_here).then_some(Side::Here)
+        }
     }
 
     pub fn upload_excludes(&self) -> Vec<String> {
@@ -210,6 +244,8 @@ host = "m4"                      # ssh host or ~/.ssh/config alias
 remote_folder = "~/mirako"       # one sub-folder per project on the remote
 remote_bin = "~/.local/bin/mirako"
 fallback = true                  # run locally when the host is unreachable
+# idle_minutes = 10              # two machines that build for each other: a build runs on the one nobody has touched for this long, or on the less loaded one when that is both or neither
+# prefer_host = "Mon-Fri 08:30-18:00"   # with idle_minutes: in these hours "both or neither" goes to the host, whatever the loads; `prefer_here` keeps it here
 gc_days = 7                      # remove a project's remote copy unused for this long (Gradle's caches there too); 0 = never
 # gc_after_pull = ["build/intermediates", "build/tmp"]   # deleted on the remote after every pull: saves disk, costs a clean build next time
 # shim_check = false             # Gradle shim: skip the ~0.1 s handshake before each build (a dead host then fails, or falls back, inside `mirako run`)
@@ -299,6 +335,31 @@ mod tests {
         assert_eq!(c.ssh, strings(&["ssh", "-p", "22"]));
         assert_eq!(c.remote_bin, "~/.local/bin/mirako");
         assert_eq!(s.load(Some("flag")).unwrap().host, "flag");
+    }
+
+    #[test]
+    fn idle_minutes_is_off_by_default_and_for_a_host_named_on_the_command_line() {
+        let s = Setup::new().global("host = \"g\"\n");
+        assert_eq!(s.load(None).unwrap().idle_minutes, 0);
+        let s = Setup::new().global("host = \"g\"\nidle_minutes = 10\n");
+        assert_eq!(s.load(None).unwrap().idle_minutes, 10);
+        assert_eq!(s.load(Some("flag")).unwrap().idle_minutes, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_preferred_side_is_the_one_whose_hours_it_is() {
+        let prefer = |text: &str| {
+            Setup::new()
+                .global(&format!("host = \"g\"\n{text}"))
+                .load(None)
+                .map(|c| c.preferred_now())
+        };
+        assert_eq!(prefer("").unwrap(), None);
+        assert_eq!(prefer("prefer_host = \"Sun-Sat 00:00-24:00\"\n").unwrap(), Some(Side::Host));
+        assert_eq!(prefer("prefer_here = \"Sun-Sat 00:00-24:00\"\n").unwrap(), Some(Side::Here));
+        let msg = format!("{:#}", prefer("prefer_here = \"always\"\n").unwrap_err());
+        assert!(msg.contains("prefer_here") && msg.contains("always"), "{msg}");
     }
 
     #[test]

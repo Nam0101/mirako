@@ -49,3 +49,7 @@ _Avoid_: plugin, hook
 
 **Local fallback**:
 Running the command on the client because the host cannot be reached.
+
+**Idle machine**:
+One without keyboard or mouse input for `idle_minutes`. Of two machines that build for each other, the idle one takes the builds.
+_Avoid_: free machine (its cores may be busy)
