@@ -32,7 +32,7 @@ pub fn setup(host: Option<&str>) -> Result<()> {
     report_host(&cfg)?;
     println!("wrote {}", shim::install()?.display());
     // the handshake installs or updates the agent on the host when needed
-    client::check(&cfg)
+    client::check(&cfg, false)
 }
 
 /// `ssh host 'exit 0'` in batch mode (`exit 0` is the same in every shell, `true` is not a command

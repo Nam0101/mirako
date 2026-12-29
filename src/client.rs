@@ -10,6 +10,7 @@ use crate::proto::{self, read_frame, write_frame, Chunk, DeltaChunk, Entry, GcRe
 use crate::rewrite::LineRewriter;
 use crate::server::{program_in, read_full};
 use crate::shim;
+use crate::usage::{self, Usage};
 use crate::xfer::Inbox;
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -503,6 +504,14 @@ impl Session {
         }
     }
 
+    fn usage(&mut self) -> Result<Usage> {
+        match self.call(&Req::Usage)? {
+            Resp::Usage(u) => Ok(u),
+            Resp::Error { msg } => bail!("remote: {msg}"),
+            other => bail!("unexpected reply {other:?}"),
+        }
+    }
+
     pub fn close(mut self) {
         let _ = self.send(&Req::Bye);
         let _ = self.writer.flush();
@@ -757,8 +766,10 @@ pub fn run(root: &Path, cfg: &Config, cmd: &[String], opts: &RunOptions) -> Resu
         dir: remote_dir.clone(),
         exclude: push_excludes.clone(),
     });
+    // nobody at this machine: the host is asked how busy it is before it gets anything to do
+    let idle = if cmd.is_empty() { None } else { usage::idle_here(cfg.idle_minutes) };
     let connecting = Instant::now();
-    let mut session = match Session::connect(cfg, first.as_ref()) {
+    let mut session = match Session::connect(cfg, first.as_ref().filter(|_| idle.is_none())) {
         Ok(s) => s,
         Err(e) if cfg.fallback && !cmd.is_empty() => {
             eprintln!("mirako: {e:#}");
@@ -769,6 +780,18 @@ pub fn run(root: &Path, cfg: &Config, cmd: &[String], opts: &RunOptions) -> Resu
         }
         Err(e) => return Err(e),
     };
+    if let Some(here) = idle {
+        if let Some(why) = usage::stays(&here, &session.usage()?, cfg.idle_minutes) {
+            eprintln!("mirako: nobody is at this machine and {} {why}: running locally", cfg.host);
+            session.close();
+            drop(lock);
+            return run_local(root, cmd);
+        }
+        if let Some(req) = &first {
+            session.send(req)?;
+            session.writer.flush()?;
+        }
+    }
     session.quiet = opts.quiet;
     let say = |s: String| {
         if !opts.quiet {
@@ -956,13 +979,34 @@ fn refresh_shim() {
     }
 }
 
-/// Quick reachability + version handshake; used by the Gradle shim before hijacking a build.
-pub fn check(cfg: &Config) -> Result<()> {
+/// Quick reachability + version handshake. `for_build` (the Gradle shim, before hijacking a build)
+/// also fails when `idle_minutes` keeps the build here; without it that rule's answer is printed.
+pub fn check(cfg: &Config, for_build: bool) -> Result<()> {
     refresh_shim();
-    let s = Session::connect(cfg, None)?;
+    let idle = usage::idle_here(cfg.idle_minutes);
+    let mut s = Session::connect(cfg, None)?;
     let os = s.remote_os.clone();
+    let stays = match &idle {
+        Some(here) => usage::stays(here, &s.usage()?, cfg.idle_minutes),
+        None => None,
+    };
     s.close();
     println!("mirako {}: {} ok ({os})", proto::VERSION, cfg.host);
+    if for_build {
+        if stays.is_some() {
+            // no figures: Gradle keeps this text with a configuration cache entry, which is reused while it stays the same
+            bail!("nobody is at this machine and {} is in use or no less loaded", cfg.host);
+        }
+    } else if cfg.idle_minutes > 0 {
+        match (idle, stays) {
+            (None, _) => println!("builds go to {}: this machine is in use", cfg.host),
+            (_, Some(why)) => println!("builds stay here: nobody is at this machine and {} {why}", cfg.host),
+            (_, None) => println!(
+                "builds go to {}: nobody is at this machine and {} is less loaded",
+                cfg.host, cfg.host
+            ),
+        }
+    }
     Ok(())
 }
 

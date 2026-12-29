@@ -14,6 +14,7 @@ pub struct FileConfig {
     pub remote_bin: Option<String>,
     pub ssh: Option<Vec<String>>,
     pub fallback: Option<bool>,
+    pub idle_minutes: Option<u32>,
     pub exclude_local: Option<Vec<String>>,
     pub exclude_remote: Option<Vec<String>>,
     pub exclude_common: Option<Vec<String>>,
@@ -35,6 +36,9 @@ pub struct Config {
     pub remote_bin: String,
     pub ssh: Vec<String>,
     pub fallback: bool,
+    /// this machine without input for this long keeps its builds, unless the host is idle too and less
+    /// loaded (`usage`); 0 = every build goes to the host
+    pub idle_minutes: u32,
     pub exclude_local: Vec<String>,
     pub exclude_remote: Vec<String>,
     pub exclude_common: Vec<String>,
@@ -115,6 +119,12 @@ impl Config {
             remote_bin: pick(g.remote_bin.clone(), p.remote_bin.clone()).unwrap_or_else(|| "~/.local/bin/mirako".into()),
             ssh: p.ssh.clone().or(g.ssh.clone()).unwrap_or_else(|| vec!["ssh".into()]),
             fallback: p.fallback.or(g.fallback).unwrap_or(false),
+            // `--host` names where the build goes
+            idle_minutes: if host_override.is_some() {
+                0
+            } else {
+                p.idle_minutes.or(g.idle_minutes).unwrap_or(0)
+            },
             exclude_local: list(
                 DEFAULT_EXCLUDE_LOCAL,
                 g.exclude_local.clone(),
@@ -210,6 +220,7 @@ host = "m4"                      # ssh host or ~/.ssh/config alias
 remote_folder = "~/mirako"       # one sub-folder per project on the remote
 remote_bin = "~/.local/bin/mirako"
 fallback = true                  # run locally when the host is unreachable
+# idle_minutes = 10              # two machines that build for each other: one nobody has touched for this long keeps its builds, unless the other is idle too and less loaded
 gc_days = 7                      # remove a project's remote copy unused for this long (Gradle's caches there too); 0 = never
 # gc_after_pull = ["build/intermediates", "build/tmp"]   # deleted on the remote after every pull: saves disk, costs a clean build next time
 # shim_check = false             # Gradle shim: skip the ~0.1 s handshake before each build (a dead host then fails, or falls back, inside `mirako run`)
@@ -299,6 +310,15 @@ mod tests {
         assert_eq!(c.ssh, strings(&["ssh", "-p", "22"]));
         assert_eq!(c.remote_bin, "~/.local/bin/mirako");
         assert_eq!(s.load(Some("flag")).unwrap().host, "flag");
+    }
+
+    #[test]
+    fn idle_minutes_is_off_by_default_and_for_a_host_named_on_the_command_line() {
+        let s = Setup::new().global("host = \"g\"\n");
+        assert_eq!(s.load(None).unwrap().idle_minutes, 0);
+        let s = Setup::new().global("host = \"g\"\nidle_minutes = 10\n");
+        assert_eq!(s.load(None).unwrap().idle_minutes, 10);
+        assert_eq!(s.load(Some("flag")).unwrap().idle_minutes, 0);
     }
 
     #[test]

@@ -149,7 +149,7 @@ gradle.rootProject { p ->
 pub const CHECK: &str = r#"// fast handshake; when the host is down the build simply stays local and untouched
 // (through ProviderFactory: the configuration cache rejects a plain execute() here, and re-runs this one before reusing an entry)
 def check = gradle.services.get(org.gradle.api.provider.ProviderFactory).exec {
-    it.commandLine(bin, "check", "--project", root.path)
+    it.commandLine(bin, "check", "--for-build", "--project", root.path)
     it.ignoreExitValue = true
 }
 if (check.result.get().exitValue != 0) { println("mirako: ${check.standardError.asText.get().trim()} — building locally"); return }"#;
@@ -339,7 +339,7 @@ mod tests {
             "!(it in installs) && it ==~ /(.*:)?((install|uninstall|connected)[A-Z]\\w*|deviceCheck)/",
             "ideTests && !sp.initScripts.any { it.name.startsWith(\"ijTestInit\") }",
             "containsKey(\"idea.debugger.dispatch.addr\")",
-            "it.commandLine(bin, \"check\", \"--project\", root.path)",
+            "it.commandLine(bin, \"check\", \"--for-build\", \"--project\", root.path)",
             "check.result.get().exitValue != 0",
             "sp.dryRun",
         ] {

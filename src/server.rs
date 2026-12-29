@@ -6,6 +6,7 @@ use crate::gc;
 use crate::index::{self, Index};
 use crate::patterns::Matcher;
 use crate::proto::{self, read_frame, write_frame, Chunk, DeltaChunk, Entry, Kind, Req, Resp, Signature, CHUNK};
+use crate::usage::Usage;
 use crate::xfer::{canonical, safe_join, Inbox};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
@@ -452,6 +453,7 @@ pub fn serve() -> Result<()> {
             }
             Req::Gc(req) => send(&out, &Resp::Gc(gc::collect(&req)?)),
             Req::Bye => std::process::exit(0),
+            Req::Usage => send(&out, &Resp::Usage(Usage::measure())),
         })();
         if let Err(e) = result {
             eprintln!("mirako serve: {e:#}");
