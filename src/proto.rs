@@ -11,7 +11,9 @@
 use crate::usage::Usage;
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::fmt;
 use std::io::{Read, Write};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -169,8 +171,11 @@ pub enum Req {
     /// Housekeeping on the host; answered with `Gc`.
     Gc(GcReq),
     Bye,
-    /// Whether somebody is at the host and how loaded it is; answered with `Usage`.
-    Usage,
+    /// Whether somebody is at the host, how loaded it is and how much room the volume of `folder`
+    /// (the `remote_folder`) has; answered with `Usage`.
+    Usage {
+        folder: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -232,23 +237,41 @@ pub fn decompress(z: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// The error of a frame that did not get through because the connection is gone, unlike one the
+/// peer refused (`Resp::Error`) or one that makes no sense. It stays recognisable under any
+/// context put on it: `e.is::<Lost>()`.
+#[derive(Debug)]
+pub struct Lost(pub Cow<'static, str>);
+
+impl Lost {
+    pub const CLOSED: Lost = Lost(Cow::Borrowed("connection closed"));
+}
+
+impl fmt::Display for Lost {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Lost {}
+
 pub fn write_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
     let bytes = postcard::to_stdvec(msg)?;
     let len = u32::try_from(bytes.len()).context("frame too large")?;
-    w.write_all(&len.to_be_bytes())?;
-    w.write_all(&bytes)?;
+    w.write_all(&len.to_be_bytes()).context(Lost::CLOSED)?;
+    w.write_all(&bytes).context(Lost::CLOSED)?;
     Ok(())
 }
 
 pub fn read_frame<R: Read, T: DeserializeOwned>(r: &mut R) -> Result<T> {
     let mut len = [0u8; 4];
-    r.read_exact(&mut len).context("connection closed")?;
+    r.read_exact(&mut len).context(Lost::CLOSED)?;
     let len = u32::from_be_bytes(len);
     if len > MAX_FRAME {
         bail!("frame of {len} bytes exceeds the limit");
     }
     let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf)?;
+    r.read_exact(&mut buf).context(Lost::CLOSED)?;
     Ok(postcard::from_bytes(&buf)?)
 }
 
@@ -428,6 +451,31 @@ mod tests {
         write_frame(&mut buf, &Req::Hello { version: "1.2.3".into() }).unwrap();
         buf.truncate(buf.len() - 2);
         assert!(read_frame::<_, Req>(&mut Cursor::new(buf)).is_err());
+    }
+
+    #[test]
+    fn a_frame_that_breaks_off_is_a_lost_connection_and_a_bad_one_is_not() {
+        let read = |bytes: &[u8]| read_frame::<_, Req>(&mut Cursor::new(bytes)).unwrap_err();
+        let mut whole = Vec::new();
+        write_frame(&mut whole, &Req::Hello { version: "1.2.3".into() }).unwrap();
+        for cut in [0, 2, 4, whole.len() - 1] {
+            assert!(read(&whole[..cut]).is::<Lost>(), "cut at {cut}");
+        }
+        assert!(read(&whole[..2]).context("pulling").is::<Lost>(), "under a context");
+        // a length above the limit, and a request that does not exist
+        assert!(!read(&(MAX_FRAME + 1).to_be_bytes()).is::<Lost>());
+        assert!(!read(&[0, 0, 0, 1, 99]).is::<Lost>());
+
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_frame(&mut Gone, &Req::Bye).unwrap_err().is::<Lost>());
     }
 
     #[test]

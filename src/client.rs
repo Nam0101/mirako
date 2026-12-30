@@ -6,20 +6,21 @@ use crate::host::{self, Shell, Source};
 use crate::index::{Index, Sigs};
 use crate::patterns::Matcher;
 use crate::progress::Progress;
-use crate::proto::{self, read_frame, write_frame, Chunk, DeltaChunk, Entry, GcReport, GcReq, Kind, Req, Resp, CHUNK};
+use crate::proto::{self, read_frame, write_frame, Chunk, DeltaChunk, Entry, GcReport, GcReq, Kind, Lost, Req, Resp, CHUNK};
 use crate::rewrite::LineRewriter;
 use crate::server::{program_in, read_full};
 use crate::shim;
 use crate::usage::{self, Place, Usage};
-use crate::xfer::Inbox;
-use anyhow::{bail, Context, Result};
+use crate::xfer::{Inbox, Pushed};
+use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, TryLockError};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,11 @@ use std::time::{Duration, Instant};
 const SSH_OPTS: &[&str] = &["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"];
 
 pub const REPO: &str = "https://github.com/Nam0101/mirako";
+
+/// Seconds before each new connection for the outputs of a command that finished, when the one it
+/// ran over is lost. `RETRY_OVERRIDE` in the environment replaces them (the end-to-end tests).
+const RETRY_PAUSES: [u64; 3] = [2, 5, 15];
+const RETRY_OVERRIDE: &str = "MIRAKO_RETRY_PAUSE";
 
 /// `ssh <opts> host`, ready for the remote command as the next argument.
 pub fn ssh(cfg: &Config) -> Command {
@@ -157,11 +163,14 @@ impl Session {
                 }
                 return Ok(Attempt::Failed {
                     code,
-                    error: anyhow::anyhow!(
-                        "no answer from `{} serve` on {} ({e}). Is the host reachable and mirako installed there? Try `mirako remote-install`.",
-                        cfg.remote_bin,
-                        cfg.host
-                    ),
+                    error: Lost(
+                        format!(
+                            "no answer from `{} serve` on {} ({e}). Is the host reachable and mirako installed there? Try `mirako remote-install`.",
+                            cfg.remote_bin, cfg.host
+                        )
+                        .into(),
+                    )
+                    .into(),
                 });
             }
         };
@@ -229,7 +238,15 @@ impl Session {
     /// Upload: make the remote copy of the upload scope identical to the local one. The scope's
     /// `Manifest` request went out with the handshake (`connect`), so the agent scans its copy
     /// while the local scan runs here. `after` is queued behind the final `Flush` (see `flush_and`).
-    pub fn push(&mut self, root: &Path, index: &mut Index, remote_dir: &str, exclude: &[String], after: &[Req]) -> Result<Stats> {
+    /// Returns that scan as well: the pull of the run needs it (see `Pushed`).
+    pub fn push(
+        &mut self,
+        root: &Path,
+        index: &mut Index,
+        remote_dir: &str,
+        exclude: &[String],
+        after: &[Req],
+    ) -> Result<(Stats, Vec<Entry>)> {
         let t = Instant::now();
         let mut local = index.scan(root, &Matcher::new(exclude)?)?;
         // a `local.properties` goes up as `portable_properties` leaves it, so its entry describes that content
@@ -333,7 +350,7 @@ impl Session {
                 bail!("remote could not store {}", again.join(", "));
             }
         }
-        Ok(stats)
+        Ok((stats, local))
     }
 
     fn send_file(&mut self, root: &Path, e: &Entry, progress: &mut Progress) -> Result<u64> {
@@ -401,11 +418,20 @@ impl Session {
 
     /// Download: the `Pull` request went up while the command ran (see `run`), so the agent is
     /// already streaming every file of the download scope that differs from the local copy; this
-    /// receives them. Never deletes anything locally. `gc_queued`: a `Gc` was sent right behind
-    /// the `Pull`, so its report follows the stream and is returned here.
-    pub fn pull(&mut self, root: &Path, index: &mut Index, remote_dir: &str, gc_queued: bool) -> Result<(Stats, Option<Result<GcReport>>)> {
-        let mut stats = Stats::default();
-        let failed = self.receive(root, index, &mut stats)?;
+    /// receives them. Never deletes anything locally, and leaves alone what changed here since the
+    /// push of the run (`pushed`). `stats` counts on from an earlier try whose connection was lost.
+    /// `gc_queued`: a `Gc` was sent right behind the `Pull`, so its report follows the stream and
+    /// is returned here.
+    pub fn pull(
+        &mut self,
+        root: &Path,
+        index: &mut Index,
+        remote_dir: &str,
+        gc_queued: bool,
+        pushed: Option<&Arc<Pushed>>,
+        stats: &mut Stats,
+    ) -> Result<Option<Result<GcReport>>> {
+        let failed = self.receive(root, index, pushed, stats)?;
         // read before the retry below, which the agent only sees after the `Gc`
         let gc = gc_queued.then(|| match read_frame(&mut self.reader)? {
             Resp::Gc(r) => Ok(r),
@@ -418,32 +444,31 @@ impl Session {
                 dir: remote_dir.into(),
                 paths: failed,
             })?;
-            self.writer.flush()?;
-            let again = self.receive(root, index, &mut stats)?;
+            self.writer.flush().context(Lost::CLOSED)?;
+            let again = self.receive(root, index, pushed, stats)?;
             if !again.is_empty() {
                 bail!("could not download {}", again.join(", "));
             }
         }
-        Ok((stats, gc))
+        Ok(gc)
     }
 
     /// Reads one stream of `Put`/`Delta`/`Symlink` frames up to its `End`, writing the files
     /// into `root`. Returns the paths whose delta rebuilt to the wrong hash.
-    fn receive(&mut self, root: &Path, index: &mut Index, stats: &mut Stats) -> Result<Vec<String>> {
+    fn receive(&mut self, root: &Path, index: &mut Index, pushed: Option<&Arc<Pushed>>, stats: &mut Stats) -> Result<Vec<String>> {
+        let mut inbox = Inbox::default().keeping(pushed.cloned());
         // the modes of a host that has none (all 0755) are not this side's either
-        let mut inbox = if self.host_modes() {
-            Inbox::default()
-        } else {
-            Inbox::default().without_modes()
-        };
+        if !self.host_modes() {
+            inbox = inbox.without_modes();
+        }
         let mut failed = Vec::new();
         let t = Instant::now();
-        self.reader.fill_buf()?;
+        self.reader.fill_buf().context(Lost::CLOSED)?;
         stats.host += t.elapsed();
         // Windows: the links of the host, which this side does not make (see `xfer::make_symlink`)
         let mut no_link = Vec::new();
         let mut progress = Progress::new("pull", None, !self.quiet);
-        loop {
+        let streamed = (|| loop {
             match self.recv()? {
                 Resp::Put(chunk) => {
                     stats.wire += chunk.data.len() as u64;
@@ -474,20 +499,20 @@ impl Session {
                     }
                 }
                 Resp::Symlink { path, .. } if cfg!(windows) => no_link.push(path),
-                Resp::Symlink { path, target } => {
-                    inbox.symlink(root, &path, &target)?;
-                    stats.files += 1;
-                }
-                Resp::End => break,
+                Resp::Symlink { path, target } => stats.files += usize::from(inbox.symlink(root, &path, &target)?),
+                Resp::End => return Ok(()),
                 other => bail!("unexpected reply {other:?}"),
             }
-        }
+        })();
+        // of a stream that broke off too: what arrived is kept, and the scan of the next try takes
+        // the temp file of a write under way for a leftover
         for f in inbox.settle()? {
             stats.files += 1;
             stats.bytes += f.size;
             index.remember(&f.path, f.size, f.mtime_ns, f.hash);
         }
         drop(progress);
+        streamed?;
         if let Some(first) = no_link.first() {
             eprintln!(
                 "mirako: {} symlink(s) of the host not made here, Windows gets none (the first: {first}); `exclude_remote_extra` leaves them out",
@@ -509,10 +534,13 @@ impl Session {
         if cfg.idle_minutes == 0 {
             return Ok((Self::connect(cfg, None)?, None));
         }
-        let mut s = Self::connect(cfg, Some(&Req::Usage))?;
+        let ask = Req::Usage {
+            folder: cfg.remote_folder.clone(),
+        };
+        let mut s = Self::connect(cfg, Some(&ask))?;
         match s.recv()? {
             Resp::Usage(there) => {
-                let place = usage::place(&Usage::measure(), &there, cfg.idle_minutes, cfg.preferred_now(), &cfg.host);
+                let place = usage::place(&Usage::measure(None), &there, cfg.idle_minutes, cfg.preferred_now(), &cfg.host);
                 Ok((s, Some(place)))
             }
             Resp::Error { msg } => bail!("remote: {msg}"),
@@ -737,6 +765,21 @@ fn summary(label: &str, s: &Stats, took: &str) -> String {
     format!("{label:<6} {}, {took}{times}", parts.join(", "))
 }
 
+/// `2 files changed here during the run, so the host's copy was not taken: a.md, b.md`, the first
+/// five by name.
+fn kept_line(kept: &[String]) -> String {
+    let files = if kept.len() == 1 { "file" } else { "files" };
+    let more = match kept.len().saturating_sub(5) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "{} {files} changed here during the run, so the host's copy was not taken: {}{more}",
+        kept.len(),
+        kept[..kept.len().min(5)].join(", ")
+    )
+}
+
 /// One run per project at a time, a second one waits here for the first: both would write the
 /// same files on either side, and a scan takes every `.mirako.*.tmp` it meets for a leftover and
 /// deletes it. The lock is the returned file (next to the project's index cache), held until it
@@ -827,10 +870,12 @@ pub fn run(root: &Path, cfg: &Config, cmd: &[String], opts: &RunOptions) -> Resu
         });
     }
 
+    let mut pushed = None;
     if opts.push {
         let t = Instant::now();
-        let s = session.push(root, &mut index, &remote_dir, &push_excludes, &after)?;
+        let (s, scanned) = session.push(root, &mut index, &remote_dir, &push_excludes, &after)?;
         index.save();
+        pushed = Some(Arc::new(Pushed::new(scanned, Matcher::new(&push_excludes)?)));
         say(summary("push", &s, &secs(t)));
     } else {
         for r in &after {
@@ -855,42 +900,49 @@ pub fn run(root: &Path, cfg: &Config, cmd: &[String], opts: &RunOptions) -> Resu
         sizes: false,
     });
     let gc_queued = opts.pull && gc_req.as_ref().is_some_and(|g| g.build.is_empty());
-    let (queued_gc, later_gc) = if gc_queued { (gc_req, None) } else { (None, gc_req) };
+    let (queued_gc, later_gc) = if gc_queued { (gc_req.map(Req::Gc), None) } else { (None, gc_req) };
 
-    // while the command runs remotely, the local side of the pull is scanned on its own thread
-    // and sent up as the `Pull` request, so the agent streams the outputs the moment the command
-    // exits; the main thread meanwhile prints the command's output
+    // the local side of the pull: its scan, sent up as the `Pull` request with the queued `Gc` behind it
+    let ask = |index: &mut Index, writer: &mut BufWriter<ChildStdin>| -> Result<()> {
+        let local = index.scan(root, &Matcher::new(&pull_excludes)?)?;
+        write_frame(writer, &pull_request(root, &remote_dir, &pull_excludes, local)?)?;
+        if let Some(req) = &queued_gc {
+            write_frame(writer, req)?;
+        }
+        writer.flush().context(Lost::CLOSED)
+    };
+
+    // while the command runs remotely, that is done on a thread of its own, so the agent streams
+    // the outputs the moment the command exits; the main thread meanwhile prints the command's output
     let mut code = 0;
     // when the command ended (or the pull scan began, without one): what the scan takes past it is the pull's
     let mut exec_end = Instant::now();
     let windows_host = !session.host_modes();
     let remote_abs = remote_root(&session.remote_home, &remote_dir, windows_host);
     let Session { reader, writer, .. } = &mut session;
-    thread::scope(|scope| -> Result<()> {
-        let scan = scope.spawn(|| -> Result<()> {
-            if !opts.pull {
-                return Ok(());
-            }
-            let local = index.scan(root, &Matcher::new(&pull_excludes)?)?;
-            write_frame(writer, &pull_request(root, &remote_dir, &pull_excludes, local)?)?;
-            if let Some(req) = queued_gc {
-                write_frame(writer, &Req::Gc(req))?;
-            }
-            Ok(writer.flush()?)
-        });
+    let asked = thread::scope(|scope| -> Result<Result<()>> {
+        let scan = scope.spawn(|| if opts.pull { ask(&mut index, writer) } else { Ok(()) });
         if !cmd.is_empty() {
             let t = Instant::now();
             // an empty line on either side of the command's output sets it apart from these lines
             say(String::new());
             let printed;
-            (code, printed) = exec_output(reader, &remote_abs, windows_host, root)?;
+            (code, printed) = exec_output(reader, &remote_abs, windows_host, root).map_err(|e| {
+                if !e.is::<Lost>() {
+                    return e;
+                }
+                anyhow!(
+                    "lost the connection to {} while the command was running: the host stops it, run it again",
+                    cfg.host
+                )
+            })?;
             exec_end = Instant::now();
             if printed {
                 say(String::new());
             }
             say(format!("exec   exit {code}, {}", secs(t)));
         }
-        scan.join().expect("scan thread panicked")
+        Ok(scan.join().expect("scan thread panicked"))
     })?;
     let pull_scan = exec_end.elapsed();
 
@@ -913,9 +965,48 @@ pub fn run(root: &Path, cfg: &Config, cmd: &[String], opts: &RunOptions) -> Resu
         Err(e) => eprintln!("mirako: gc: {e:#}"),
     };
     if opts.pull {
-        let (mut s, gc) = session.pull(root, &mut index, &remote_dir, gc_queued)?;
+        let mut s = Stats {
+            scan: pull_scan,
+            ..Default::default()
+        };
+        let mut pulled = asked.and_then(|()| session.pull(root, &mut index, &remote_dir, gc_queued, pushed.as_ref(), &mut s));
+        // the command has finished and its outputs are on the host: when only the connection is
+        // gone, another one asks for them again. Never for the command.
+        let lost = |e: &anyhow::Error| !cmd.is_empty() && e.is::<Lost>();
+        let fixed = std::env::var(RETRY_OVERRIDE).ok().and_then(|s| s.parse().ok());
+        for (i, pause) in RETRY_PAUSES.iter().enumerate() {
+            if !pulled.as_ref().is_err_and(lost) {
+                break;
+            }
+            let pause = fixed.unwrap_or(*pause);
+            eprintln!(
+                "mirako: the connection to {} was lost after the command finished: connecting again for its outputs in {pause}s ({} of {})",
+                cfg.host,
+                i + 1,
+                RETRY_PAUSES.len()
+            );
+            thread::sleep(Duration::from_secs(pause));
+            pulled = Session::connect(cfg, None).and_then(|again| {
+                session = again;
+                session.quiet = opts.quiet;
+                ask(&mut index, &mut session.writer)?;
+                session.pull(root, &mut index, &remote_dir, gc_queued, pushed.as_ref(), &mut s)
+            });
+        }
+        let kept = pushed.map(|p| p.kept()).unwrap_or_default();
+        if !kept.is_empty() {
+            eprintln!("mirako: {}", kept_line(&kept));
+        }
+        let gc = pulled.map_err(|e| {
+            if !lost(&e) {
+                return e;
+            }
+            e.context(format!(
+                "the command finished with exit {code} on {}, but its outputs did not come back",
+                cfg.host
+            ))
+        })?;
         index.save();
-        s.scan = pull_scan;
         say(summary("pull", &s, &secs(exec_end)));
         if let Some(r) = gc {
             report(r);
@@ -1179,6 +1270,18 @@ mod tests {
         assert_eq!(
             summary("push", &Stats { files: 0, deltas: 0, ..s }, "1.4s"),
             "push   up to date, 1.4s (scan 1.2s, host scan 0.1s)"
+        );
+    }
+
+    #[test]
+    fn kept_files_are_named_up_to_the_fifth() {
+        let files = |n: usize| (1..=n).map(|i| format!("{i}.md")).collect::<Vec<_>>();
+        let said = "changed here during the run, so the host's copy was not taken:";
+        assert_eq!(kept_line(&files(1)), format!("1 file {said} 1.md"));
+        assert_eq!(kept_line(&files(5)), format!("5 files {said} 1.md, 2.md, 3.md, 4.md, 5.md"));
+        assert_eq!(
+            kept_line(&files(7)),
+            format!("7 files {said} 1.md, 2.md, 3.md, 4.md, 5.md and 2 more")
         );
     }
 

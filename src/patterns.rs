@@ -74,6 +74,11 @@ impl Matcher {
     pub fn skip_subtree(&self, rel: &str) -> bool {
         self.excluded(rel) && !self.include_ancestors.is_match(rel)
     }
+
+    /// Whether a scan lists `rel` when it is there: not excluded, and in no directory the walk skips.
+    pub fn reaches(&self, rel: &str) -> bool {
+        !self.excluded(rel) && !rel.match_indices('/').any(|(i, _)| self.skip_subtree(&rel[..i]))
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +120,16 @@ mod tests {
         assert!(!m.skip_subtree("app/build/intermediates"));
         assert!(m.skip_subtree("app/build/intermediates/dex"));
         assert!(!m.skip_subtree("app/build/intermediates/apk_ide_redirect_file"));
+    }
+
+    #[test]
+    fn a_scan_reaches_what_is_not_excluded_and_not_under_a_skipped_directory() {
+        let m = m(&["build", "!build/keep", "!*.apk"]);
+        assert!(m.reaches("app/notes.md") && m.reaches("app/build/keep/x"));
+        assert!(!m.reaches("app/build/out.txt"));
+        // included by its name, but the walk never enters `build/outputs`
+        assert!(!m.excluded("build/outputs/a.apk") && !m.reaches("build/outputs/a.apk"));
+        assert!(m.reaches("a.apk"));
     }
 
     #[test]

@@ -78,7 +78,7 @@ pub fn collect(req: &GcReq) -> Result<GcReport> {
             gradle_retention(&home, req.gradle_days)?;
         }
     }
-    report.free = free_space(&folder);
+    report.free = free_space(&folder).unwrap_or(0);
     Ok(report)
 }
 
@@ -180,33 +180,36 @@ pub fn gradle_retention(home: &Path, days: u32) -> Result<()> {
     Ok(())
 }
 
-/// Free bytes on the volume holding `p` (0 when unknown).
+/// Free bytes on the volume `p` is on, or will be on once it is made; `None` when unknown.
+pub fn free_space_for(p: &Path) -> Option<u64> {
+    p.ancestors().find_map(free_space)
+}
+
+/// Free bytes on the volume holding `p`; `None` when unknown, a missing `p` included.
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)] // the field types differ between macOS and Linux
-fn free_space(p: &Path) -> u64 {
+fn free_space(p: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
-        return 0;
-    };
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a NUL-terminated path and `st` a correctly sized out-parameter
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return 0;
+        return None;
     }
-    st.f_bavail as u64 * st.f_frsize as u64
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
 }
 
 #[cfg(windows)]
-fn free_space(p: &Path) -> u64 {
+fn free_space(p: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut free = 0u64;
     // SAFETY: `wide` is NUL-terminated and `free` a valid out-parameter; the other two may be null
     if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
-        return 0;
+        return None;
     }
-    free
+    Some(free)
 }
 
 #[cfg(test)]
@@ -407,10 +410,11 @@ mod tests {
     }
 
     #[test]
-    fn free_space_is_positive_for_a_real_dir_and_zero_for_a_missing_one() {
+    fn free_space_is_that_of_a_real_dir_and_for_a_missing_one_of_where_it_would_be() {
         let (_d, t) = canon_tempdir();
-        assert!(free_space(&t) > 0);
-        assert_eq!(free_space(&t.join("missing")), 0);
+        assert!(free_space(&t).unwrap() > 0);
+        assert_eq!(free_space(&t.join("missing")), None);
+        assert!(free_space_for(&t.join("missing/deeper")).unwrap() > 0);
     }
 
     #[test]

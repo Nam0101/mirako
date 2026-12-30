@@ -1,9 +1,12 @@
 //! `idle_minutes`: which of two paired machines a build runs on. The one nobody is at; when both
 //! are in use, or neither is, the one `prefer_host`/`prefer_here` names at this hour, or else the
-//! less loaded one.
+//! less loaded one. A host short of disk gets none.
 
+use crate::client::human;
+use crate::gc;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -14,23 +17,31 @@ pub struct Usage {
     pub idle: Option<Duration>,
     /// 1-minute load average per core
     pub load: Option<f64>,
+    /// bytes free where a host keeps its project copies
+    pub free: Option<u64>,
 }
 
-/// `<idle seconds> <load>` in this variable replaces the measurement (the end-to-end tests).
+/// `<idle seconds> <load> [<free bytes>]` in this variable replaces the measurement (the end-to-end tests).
 const OVERRIDE: &str = "MIRAKO_USAGE";
 
+/// A host with less free than this gets no build: it would fail halfway for want of space.
+const MIN_FREE: u64 = 5 << 30;
+
 impl Usage {
-    pub fn measure() -> Self {
+    /// `copies` is the folder of the project copies, on a host.
+    pub fn measure(copies: Option<&Path>) -> Self {
         if let Ok(fixed) = std::env::var(OVERRIDE) {
             let mut n = fixed.split_whitespace().map(|n| n.parse::<f64>().ok());
             return Usage {
                 idle: n.next().flatten().map(Duration::from_secs_f64),
                 load: n.next().flatten(),
+                free: n.next().flatten().map(|b| b as u64),
             };
         }
         Usage {
             idle: input_idle(),
             load: load_per_core(),
+            free: copies.and_then(gc::free_space_for),
         }
     }
 }
@@ -122,8 +133,15 @@ fn local_time() -> Option<(usize, u32)> {
 }
 
 /// The rule, for a build started on the machine `here` whose host is `there`. A client that cannot
-/// tell whether it is in use counts as in use, a host as idle: the build goes to the host.
+/// tell whether it is in use counts as in use, a host as idle: the build goes to the host. So it
+/// does when the host cannot tell how much disk it has left.
 pub fn place(here: &Usage, there: &Usage, idle_minutes: u32, prefer: Option<Side>, host: &str) -> Place {
+    if let Some(free) = there.free.filter(|&f| f < MIN_FREE) {
+        return Place {
+            here: true,
+            why: format!("{host} has only {} of disk left", human(free)),
+        };
+    }
     let limit = Duration::from_secs(u64::from(idle_minutes) * 60);
     let used_here = here.idle.is_none_or(|i| i < limit);
     let used_there = there.idle.is_some_and(|i| i < limit);
@@ -206,6 +224,7 @@ mod tests {
         Usage {
             idle: idle_minutes.into().map(|m| Duration::from_secs(m * 60)),
             load: load.into(),
+            free: None,
         }
     }
 
@@ -253,6 +272,31 @@ mod tests {
         assert!(!place(&usage(0, 1.0), &usage(30, 1.0), 10, Some(Side::Here), "m4").here);
         let why = place(&usage(30, 0.0), &usage(30, 9.0), 10, Some(Side::Host), "m4").why;
         assert_eq!(why, "neither machine is in use, and m4 is preferred at this hour");
+    }
+
+    #[test]
+    fn a_host_short_of_disk_gets_no_build_and_one_that_cannot_tell_does() {
+        let left = |free| Usage { free, ..usage(30, 0.0) };
+        for prefer in [None, Some(Side::Host)] {
+            let at = |free| place(&usage(0, 9.0), &left(free), 10, prefer, "m4");
+            assert!(at(Some(0)).here && at(Some(MIN_FREE - 1)).here);
+            assert!(!at(Some(MIN_FREE)).here && !at(None).here);
+            assert_eq!(at(Some(3 << 29)).why, "m4 has only 1.5 GB of disk left");
+        }
+        // this machine's own disk is not asked about
+        assert!(
+            !place(
+                &Usage {
+                    free: Some(0),
+                    ..usage(0, 9.0)
+                },
+                &left(None),
+                10,
+                None,
+                "m4"
+            )
+            .here
+        );
     }
 
     #[test]
