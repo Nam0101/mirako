@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
@@ -86,10 +87,7 @@ impl Index {
                 continue;
             }
             if ft.is_symlink() {
-                let target = fs::read_link(e.path())?.to_string_lossy().into_owned();
-                // the wire is `/`-separated, the target of a link made on Windows is not
-                #[cfg(windows)]
-                let target = target.replace('\\', "/");
+                let target = link_target(e.path())?;
                 let md = e.path().symlink_metadata()?;
                 links.push(Entry {
                     path: rel,
@@ -243,6 +241,15 @@ pub fn rel_path(root: &Path, p: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// The target of the symlink `p` as an `Entry` has it.
+pub fn link_target(p: &Path) -> io::Result<String> {
+    let target = fs::read_link(p)?.to_string_lossy().into_owned();
+    // the wire is `/`-separated, the target of a link made on Windows is not
+    #[cfg(windows)]
+    let target = target.replace('\\', "/");
+    Ok(target)
 }
 
 pub fn mtime_ns(md: &fs::Metadata) -> i64 {

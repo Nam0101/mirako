@@ -7,11 +7,12 @@
 
 #![cfg(unix)] // the loopback "ssh" is `sh`, and the sandbox is `HOME`
 
+use mirako::proto::{read_frame, write_frame, Req, Resp};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -106,6 +107,7 @@ impl Scratch {
             .env_remove("MIRAKO_LOCAL")
             .env_remove("MIRAKO_REMOTE")
             .env_remove("MIRAKO_USAGE")
+            .env("MIRAKO_RETRY_PAUSE", "0")
             .env_remove("PWD");
         cmd
     }
@@ -146,6 +148,17 @@ impl Proj<'_> {
         text.push_str(extra);
         text.push('\n');
         fs::write(self.root.join("mirako.toml"), text).unwrap();
+    }
+
+    /// A `mirako.toml` whose "ssh" is `between_client_and_agent`: see there for `cut` and `hook`.
+    fn between(&self, cut: &str, hook: &str) {
+        fs::write(self.scratch.path.join("hook.sh"), hook).unwrap();
+        let script = format!(
+            "BETWEEN={:?} CUT={cut:?} exec {:?} --exact between_client_and_agent --nocapture 3>&1 >/dev/null",
+            self.scratch.path,
+            std::env::current_exe().unwrap()
+        );
+        self.config(&format!("ssh = [\"sh\", \"-c\", {script:?}]"));
     }
 
     fn mirako(&self, args: &[&str]) -> Output {
@@ -576,6 +589,73 @@ fn in_the_preferred_hours_the_loads_do_not_matter() {
     }
 }
 
+/// The third field of `MIRAKO_USAGE` is the free space of the host in bytes.
+#[test]
+fn a_host_short_of_disk_gets_no_build_whoever_is_in_use() {
+    const GIB: u64 = 1 << 30;
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    let root = p.root.to_str().unwrap();
+    let always = "prefer_host = \"Sun-Sat 00:00-24:00\"\n";
+    for (prefer, here, there, left) in [
+        ("", "0 9", format!("600 0 {}", 5 * GIB - 1), Some("5.0 GB")), // in use here only
+        ("", "600 9", format!("600 0 {}", 3 * GIB), Some("3.0 GB")),   // the host is the less loaded one
+        (always, "0 9", "0 0 0".into(), Some("0 B")),                  // preferred, and full to the last byte
+        ("", "0 9", format!("600 0 {}", 5 * GIB), None),
+        ("", "0 9", "600 0".into(), None), // not measured
+        ("", "600 0", format!("0 9 {}", 100 * GIB), Some("in use")),
+    ] {
+        p.config(&format!(
+            "idle_minutes = 10\n{prefer}ssh = [\"sh\", \"-c\", {:?}]",
+            format!("MIRAKO_USAGE='{there}' exec {BIN} serve")
+        ));
+        let mirako = |args: &[&str]| s.command(args).env("MIRAKO_USAGE", here).output().unwrap();
+        let case = format!("{prefer}here {here}, there {there}");
+
+        let o = mirako(&["run", "--project", root, "--", "sh", "-c", "echo local=$MIRAKO_LOCAL"]);
+        assert_eq!(o.status.code(), Some(0), "{case}: {}", show(&o));
+        assert_eq!(stdout(&o).contains("local=1\n"), left.is_some(), "{case}: {}", show(&o));
+
+        let o = mirako(&["check", "--project", root]);
+        assert_eq!(o.status.code(), Some(0), "{case}: {}", show(&o));
+        let says = stdout(&o).lines().last().unwrap().to_string();
+        match left {
+            Some(why) => assert!(says.starts_with("builds stay here: loop ") && says.contains(why), "{case}: {says}"),
+            None => assert!(says.starts_with("builds go to loop: "), "{case}: {says}"),
+        }
+
+        // the same words whatever the reason: Gradle fingerprints them
+        let o = mirako(&["check", "--for-build", "--project", root]);
+        let want = if left.is_some() {
+            "mirako: `idle_minutes` keeps this build here (`mirako check` says why)\n"
+        } else {
+            ""
+        };
+        assert_eq!(o.status.success(), left.is_none(), "{case}: {}", show(&o));
+        assert_eq!(stderr(&o), want, "{case}");
+        assert_eq!(stdout(&o).lines().count(), 1, "{case}: {}", show(&o));
+    }
+}
+
+/// The host measures itself here, and has no `remote_folder` yet. (Fails on a machine with less
+/// than 5 GiB free.)
+#[test]
+fn a_new_host_without_its_remote_folder_gets_the_build() {
+    let s = Scratch::new();
+    let p = s.project(
+        "app",
+        "idle_minutes = 10\nprefer_host = \"Sun-Sat 00:00-24:00\"\nssh = [\"env\", \"-u\", \"MIRAKO_USAGE\", \"sh\", \"-c\", \"exec $BIN serve\"]",
+    );
+    assert!(!s.remote_folder().exists());
+    let o = s
+        .command(&["check", "--project", p.root.to_str().unwrap()])
+        .env("MIRAKO_USAGE", "0 0")
+        .env("BIN", BIN)
+        .output()
+        .unwrap();
+    assert!(stdout(&o).contains("builds go to loop: "), "{}", show(&o));
+}
+
 #[test]
 fn check_reports_the_agent_version() {
     let s = Scratch::new();
@@ -990,6 +1070,352 @@ fn setup_checks_ssh_reports_the_host_and_installs_shim_and_agent() {
     let o = s.mirako(&["setup"]);
     assert_eq!(o.status.code(), Some(2), "{}", show(&o));
     assert!(stderr(&o).contains("ssh loop failed: Permission denied"), "{}", show(&o));
+}
+
+/// Not a test of its own: with `BETWEEN` set (the scratch dir) it is the "ssh" of `Proj::between`,
+/// a process that passes the frames of client and agent on.
+///
+/// * `hook.sh` runs in the scratch dir before a `Flush` or a `Pull` goes on to the agent, so after
+///   the client's scan for the push, or for the pull; `$1` is that name, `$2` the number of the connection.
+/// * `CUT` has a word for each connection, from the first: the name of the frame of the agent after
+///   which it breaks, in the middle of the next one, or `none` for one that never comes up.
+/// * `frames.log` gets a line `<connection> <request>` for each request but the file contents.
+#[test]
+fn between_client_and_agent() {
+    let Some(dir) = std::env::var_os("BETWEEN").map(PathBuf::from) else {
+        return;
+    };
+    let append = |name: &str, line: String| {
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(dir.join(name)).unwrap();
+        writeln!(f, "{line}").unwrap();
+    };
+    append("connections", "up".into());
+    let connection = read(&dir.join("connections")).iter().filter(|b| **b == b'\n').count();
+    let cuts = std::env::var("CUT").unwrap();
+    let cut = cuts.split_whitespace().nth(connection - 1).unwrap_or_default().to_string();
+    if cut == "none" {
+        std::process::exit(255);
+    }
+
+    // without the client's end of the pipe, or the agent would hold the broken connection open
+    let mut agent = Command::new("sh")
+        .args(["-c", &format!("exec {BIN} serve 3>&-")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to_agent = agent.stdin.take().unwrap();
+    let mut from_agent = BufReader::new(agent.stdout.take().unwrap());
+    // stdout is the test harness's
+    let mut to_client = fs::OpenOptions::new().write(true).open("/dev/fd/3").unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut from_client = io::stdin().lock();
+            while let Ok(req) = read_frame::<_, Req>(&mut from_client) {
+                let name = match req {
+                    Req::Hello { .. } => "Hello",
+                    Req::Manifest { .. } => "Manifest",
+                    Req::Flush => "Flush",
+                    Req::Exec { .. } => "Exec",
+                    Req::Pull { .. } => "Pull",
+                    Req::Gc(_) => "Gc",
+                    Req::Bye => "Bye",
+                    _ => "",
+                };
+                if !name.is_empty() {
+                    append("frames.log", format!("{connection} {name}"));
+                }
+                if ["Flush", "Pull"].contains(&name) {
+                    let hook = Command::new("sh")
+                        .args(["hook.sh", name, &connection.to_string()])
+                        .current_dir(&dir)
+                        .status();
+                    assert!(hook.unwrap().success());
+                }
+                write_frame(&mut to_agent, &req).unwrap();
+                if name == "Exec" && cut == "Exit" {
+                    // the `Pull` of the client stays in the pipe
+                    loop {
+                        thread::park();
+                    }
+                }
+            }
+            // the client is gone
+            std::process::exit(0);
+        });
+        while let Ok(resp) = read_frame::<_, Resp>(&mut from_agent) {
+            write_frame(&mut to_client, &resp).unwrap();
+            let name = match resp {
+                Resp::Output { .. } => "Output",
+                Resp::Exit { .. } => "Exit",
+                Resp::Put(_) => "Put",
+                _ => "",
+            };
+            if name == cut && !cut.is_empty() {
+                // a frame of 100 bytes, two of them
+                to_client.write_all(&[0, 0, 0, 100, 1, 2]).unwrap();
+                std::process::exit(255);
+            }
+        }
+        agent.wait().unwrap();
+        std::process::exit(0);
+    });
+}
+
+/// The requests of one connection through `between_client_and_agent`.
+fn requests(s: &Scratch, connection: usize) -> Vec<String> {
+    let log = String::from_utf8(read(&s.path.join("frames.log"))).unwrap();
+    let of = format!("{connection} ");
+    log.lines().filter_map(|l| l.strip_prefix(&of)).map(str::to_string).collect()
+}
+
+/// The line naming the files the pull left alone, if there is one.
+fn kept(o: &Output) -> Option<String> {
+    let err = stderr(o);
+    let lines: Vec<&str> = err.lines().filter(|l| l.contains("changed here during the run")).collect();
+    assert!(lines.len() < 2, "{}", show(o));
+    lines.first().map(|l| l.to_string())
+}
+
+fn assert_holds(path: &Path, want: &str) {
+    let is = read(path);
+    assert!(
+        is == want.as_bytes(),
+        "{} should hold {want:?}, it holds {} bytes: {:?}…",
+        path.file_name().unwrap().display(),
+        is.len(),
+        String::from_utf8_lossy(&is[..is.len().min(20)])
+    );
+}
+
+/// Edited, created, deleted and turned into something else here, between the scan for the push and
+/// the one for the pull (`Flush`) and after both (`Pull`), while the command changes the same files.
+#[test]
+fn what_changes_here_during_a_run_survives_its_pull() {
+    for window in ["Flush", "Pull"] {
+        let s = Scratch::new();
+        let p = s.project("app", "");
+        for f in ["edited.md", "docs/gone.md", "swapped.md"] {
+            p.write(f, b"v1\n");
+        }
+        symlink("v1", p.root.join("link")).unwrap();
+        let here = "echo mine > edited.md; echo mine > new.md; rm -r docs swapped.md; mkdir swapped.md; ln -sfn mine link";
+        p.between("", &format!("if [ $1 = {window} ]; then cd app; {here}; fi"));
+        let there = "for f in edited.md docs/gone.md swapped.md new.md; do echo host > $f; done; ln -sfn host link; exit 3";
+        let o = p.run(&[], &["sh", "-c", there]);
+        assert_holds(&p.root.join("edited.md"), "mine\n");
+        assert_holds(&p.root.join("new.md"), "mine\n");
+        assert!(!p.root.join("docs").exists(), "{window}: a deleted file came back");
+        assert!(p.root.join("swapped.md").is_dir(), "{window}");
+        assert_eq!(fs::read_link(p.root.join("link")).unwrap(), Path::new("mine"), "{window}");
+        assert_eq!(o.status.code(), Some(3), "{window}: {}", show(&o));
+        let line = kept(&o).unwrap_or_else(|| panic!("{window}: nothing said: {}", show(&o)));
+        assert!(
+            line.starts_with("mirako: 5 files ") && line.ends_with(": docs/gone.md, edited.md, link, new.md, swapped.md"),
+            "{window}: {line}"
+        );
+        assert_eq!(counts(self::line(&stdout(&o), "pull")).0, 0, "{window}: {}", show(&o));
+
+        // the next run takes them up
+        p.config("");
+        let o = p.run(&[], &["true"]);
+        assert_eq!(kept(&o), None, "{window}");
+        assert_holds(&p.remote.join("edited.md"), "mine\n");
+        assert!(!p.remote.join("docs/gone.md").exists(), "{window}");
+    }
+}
+
+/// The host has nothing to do with the file: it only still has what was pushed.
+#[test]
+fn a_change_made_here_during_the_upload_is_not_reverted() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    p.write("CHANGELOG.md", b"v1\n");
+    p.write("gone.md", b"v1\n");
+    p.between("", "if [ $1 = Flush ]; then echo mine > app/CHANGELOG.md; rm app/gone.md; fi");
+    let o = p.run(&[], &["true"]);
+    assert_holds(&p.root.join("CHANGELOG.md"), "mine\n");
+    assert!(!p.root.join("gone.md").exists(), "a deleted file came back");
+    assert_eq!(o.status.code(), Some(0), "{}", show(&o));
+    let line = kept(&o).unwrap_or_else(|| panic!("nothing said: {}", show(&o)));
+    assert!(line.ends_with(": CHANGELOG.md, gone.md"), "{line}");
+}
+
+#[test]
+fn a_big_file_changed_here_survives_whole_or_as_a_delta() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    p.write("mid.bin", &noise(300_000, 1));
+    p.write("large.bin", &noise(5_000_000, 2));
+    p.write("gone.bin", &noise(5_000_000, 3));
+    // the first two are in the `Pull` with their signatures, so they come as deltas; the others
+    // are not, and come in two chunks each
+    p.between(
+        "",
+        "case $1 in Flush) rm app/gone.bin ;; Pull) for f in mid large new; do echo mine > app/$f.bin; done ;; esac",
+    );
+    let change = "echo x >> mid.bin; echo x >> large.bin; head -c 5000000 /dev/zero > new.bin";
+    let o = p.run(&[], &["sh", "-c", change]);
+    for f in ["mid.bin", "large.bin", "new.bin"] {
+        assert_holds(&p.root.join(f), "mine\n");
+    }
+    assert!(!p.root.join("gone.bin").exists(), "a deleted file came back");
+    assert_eq!(o.status.code(), Some(0), "{}", show(&o));
+    let line = kept(&o).unwrap_or_else(|| panic!("nothing said: {}", show(&o)));
+    assert!(line.ends_with(": gone.bin, large.bin, mid.bin, new.bin"), "{line}");
+    let left = fs::read_dir(&p.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap());
+    assert_eq!(left.filter(|n| n.starts_with(".mirako.")).count(), 0);
+}
+
+#[test]
+fn what_only_the_host_changed_still_comes_back() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    for f in ["rewritten.md", "touched.md", "build/out.txt"] {
+        p.write(f, b"v1\n");
+    }
+    p.write("large.bin", &noise(5_000_000, 2));
+    p.write("local.properties", b"sdk.dir=/x\nKEY=1\n");
+    // a new mtime is no change, and a build output is the host's whatever happened to it here
+    p.between(
+        "",
+        "if [ $1 = Pull ]; then touch app/touched.md app/large.bin; echo mine > app/build/out.txt; echo KEY=2 > app/local.properties; fi",
+    );
+    let change = "mkdir build; for f in rewritten.md touched.md new.md build/out.txt; do echo host > $f; done; echo host > large.bin";
+    let o = p.run(&[], &["sh", "-c", change]);
+    assert_eq!(o.status.code(), Some(0), "{}", show(&o));
+    for f in ["rewritten.md", "touched.md", "new.md", "build/out.txt", "large.bin"] {
+        assert_holds(&p.root.join(f), "host\n");
+    }
+    assert_holds(&p.root.join("local.properties"), "KEY=2\n");
+    assert_eq!(kept(&o), None);
+}
+
+#[test]
+fn without_a_push_the_hosts_copy_wins_as_ever() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    p.write("notes.md", b"v1\n");
+    p.run_ok(&[], &["true"]);
+    for args in [&["pull", "--project"][..], &["run", "--no-push", "--project"]] {
+        p.write("notes.md", b"mine\n");
+        let mut args = args.to_vec();
+        args.push(p.root.to_str().unwrap());
+        if args[0] == "run" {
+            args.extend(["--", "true"]);
+        }
+        let o = s.mirako(&args);
+        assert_eq!(o.status.code(), Some(0), "{}", show(&o));
+        assert_holds(&p.root.join("notes.md"), "v1\n");
+        assert_eq!(kept(&o), None);
+    }
+}
+
+/// How often a run said that it connects again.
+fn reconnects(o: &Output) -> usize {
+    stderr(o)
+        .lines()
+        .filter(|l| l.contains("was lost after the command finished"))
+        .count()
+}
+
+#[test]
+fn a_connection_lost_after_the_command_is_made_again_for_the_outputs() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    // enough of them that the `Pull` does not fit in a pipe: the client is still writing it when the connection breaks
+    for i in 0..2_000 {
+        p.write(&format!("docs/{i}.md"), b"v1\n");
+    }
+    p.between("Exit none", "");
+    // the command runs in `<scratch>/remote/app`
+    let o = p.run(
+        &[],
+        &["sh", "-c", "echo ran >> ../../ran; mkdir build; echo out > build/out.txt; exit 3"],
+    );
+    assert_eq!(o.status.code(), Some(3), "{}", show(&o));
+    assert_holds(&p.root.join("build/out.txt"), "out\n");
+    assert_holds(&s.path.join("ran"), "ran\n");
+    // the second connection did not come up
+    assert_eq!(reconnects(&o), 2, "{}", show(&o));
+    assert_eq!(requests(&s, 3), ["Hello", "Pull", "Gc", "Bye"]);
+    assert_eq!(kept(&o), None);
+}
+
+#[test]
+fn a_pull_cut_short_goes_on_from_there_and_still_keeps_what_changed_here() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    p.write("notes.md", b"v1\n");
+    p.between("Put", "if [ \"$*\" = 'Pull 2' ]; then echo mine > app/notes.md; fi");
+    let outputs = "echo ran >> ../../ran; mkdir build; for f in build/a build/b notes.md; do echo host > $f; done";
+    let o = p.run(&[], &["sh", "-c", outputs]);
+    assert_eq!(o.status.code(), Some(0), "{}", show(&o));
+    for f in ["build/a", "build/b"] {
+        assert_holds(&p.root.join(f), "host\n");
+    }
+    assert_holds(&p.root.join("notes.md"), "mine\n");
+    assert_holds(&s.path.join("ran"), "ran\n");
+    assert_eq!(reconnects(&o), 1, "{}", show(&o));
+    let line = kept(&o).unwrap_or_else(|| panic!("nothing said: {}", show(&o)));
+    assert!(line.ends_with(": notes.md"), "{line}");
+    // `build/a` came over the first connection, and not again over the second
+    assert_eq!(counts(self::line(&stdout(&o), "pull")).0, 2, "{}", show(&o));
+}
+
+#[test]
+fn a_run_whose_outputs_never_come_back_says_that_the_command_finished() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    p.write("src/a.txt", b"a");
+    p.between("Exit Put Put Put", "");
+    let outputs = "echo ran >> ../../ran; mkdir build; for f in a b c d e; do echo host > build/$f; done; exit 3";
+    let o = p.run(&[], &["sh", "-c", outputs]);
+    assert_eq!(o.status.code(), Some(2), "{}", show(&o));
+    let want = "mirako: the command finished with exit 3 on loop, but its outputs did not come back";
+    assert!(stderr(&o).contains(want), "{}", show(&o));
+    assert_eq!(reconnects(&o), 3, "{}", show(&o));
+    assert_holds(&s.path.join("ran"), "ran\n");
+    // one more output over each connection
+    assert!(p.root.join("build/c").exists() && !p.root.join("build/d").exists());
+}
+
+#[test]
+fn a_connection_lost_while_the_command_runs_is_the_end_of_the_run() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    p.write("src/a.txt", b"a");
+    p.between("Output", "");
+    let o = p.run(&[], &["sh", "-c", "echo ran >> ../../ran; echo started; sleep 1; touch finished"]);
+    assert_eq!(o.status.code(), Some(2), "{}", show(&o));
+    let want = "mirako: lost the connection to loop while the command was running: the host stops it, run it again\n";
+    assert!(stderr(&o).contains(want), "{}", show(&o));
+    assert!(!stderr(&o).contains("fill whole buffer"), "{}", show(&o));
+    thread::sleep(Duration::from_millis(1_200));
+    assert_holds(&s.path.join("ran"), "ran\n");
+    assert!(!p.remote.join("finished").exists(), "the command went on");
+    assert_holds(&s.path.join("connections"), "up\n");
+}
+
+#[test]
+fn only_a_lost_connection_is_made_again() {
+    let s = Scratch::new();
+    let p = s.project("app", "");
+    p.write("src/a.txt", b"a");
+    p.between("", "");
+    // the agent cannot read an output, then this side cannot write one: `build` is a file here
+    for (command, says) in [
+        ("mkdir build; echo x > build/out; chmod 0 build/out", "remote: hashing build/out"),
+        ("chmod 600 build/out; echo mine > ../../app/build", "writing build/out"),
+    ] {
+        let o = p.run(&[], &["sh", "-c", command]);
+        assert_eq!(o.status.code(), Some(2), "{}", show(&o));
+        assert!(stderr(&o).contains(says), "{}", show(&o));
+        assert_eq!(reconnects(&o), 0, "{}", show(&o));
+    }
+    assert_holds(&s.path.join("connections"), "up\nup\n");
 }
 
 // Properties of the sync: random sequences of changes, each round synced by the real binary.

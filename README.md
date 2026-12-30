@@ -22,8 +22,8 @@ build outputs back. It is a single Rust binary, installed on both ends, in the s
   are queued ahead of the replies they do not need: the whole round trip of a no-op run is
   three link latencies (handshake + push manifest, flush + exec, pull).
 - **Never deletes locally.** The upload mirrors the remote to your sources (deletes there);
-  the download only adds or replaces files. Your `.git`, `local.properties` and IDE state
-  are untouched.
+  the download only adds or replaces files, and none that you changed while the build ran.
+  Your `.git`, `local.properties` and IDE state are untouched.
 - **Output paths rewritten.** Remote paths in the build log are replaced by local ones, so
   error links in the terminal and the IDE keep working.
 - **Android Studio support** through a Gradle init script that hands every build to
@@ -164,6 +164,13 @@ uses. Setting `exclude_remote` replaces that list; `exclude_remote_extra` adds t
 A pull compares content: a file whose mode alone changed on the host keeps its mode here until
 its content changes too.
 
+You can go on working while a build runs. A file of the upload that you edit, create, delete or
+replace after the run has scanned it stays as you left it: the pull does not write the host's older
+copy over it, and one line on stderr names such files. What the build itself changed on the host (a
+formatter, a new file) comes back as long as you did not touch the same file. Files outside the
+upload, the build outputs, are always the host's, and so is everything in a `mirako pull` or a run
+with `--no-push`, which have no upload to compare with.
+
 `local.properties` is uploaded without its `sdk.dir`, `ndk.dir` and `cmake.dir` lines: the keys a
 build reads from it (API keys, the secrets plugin) are there on the host, and the SDK is still
 found through the host's `ANDROID_HOME`. It is never downloaded. This goes for every file of
@@ -190,6 +197,13 @@ Stopping a run (Ctrl-C, the stop button of Android Studio) stops the command on 
 well: when the connection closes the agent sends SIGTERM to the command and everything it
 started, and SIGKILL to what is left two seconds later at most (a Windows host ends them all at
 once). Two runs of one project never overlap: the second waits for the first.
+
+A connection that drops while the command runs has the same effect: the host stops the command, and
+the run ends with exit code 2 and says to run it again. One that drops after the command has finished
+costs nothing but time: the client connects again, up to three times (after 2, 5 and 15 seconds), and
+fetches the outputs that are still missing. The command does not run a second time, and the run ends
+with its exit code; when none of the three gets through, with 2 and a message that says how the
+command ended.
 
 A transfer that takes more than a second reports on stderr how far it is
 (`push   42.0 MB of 95.4 MB, 12.1 MB/s`; a pull counts the bytes received): one line redrawn in
@@ -285,6 +299,9 @@ Nothing has to be switched when you move:
 - The preferred one is per machine, in its local time: `prefer_host = "Mon-Fri 08:30-18:00"` on one
   and `prefer_here = "Mon-Fri 08:30-18:00"` on the other name the same machine for office hours, so
   a lunch break does not bring builds to the desk you come back to. Not read on Windows.
+- A host with less than 5 GiB free on the volume of its `remote_folder` gets no build, whoever is in
+  use and whatever is preferred: the build stays here. Only `idle_minutes` asks for that; without it,
+  or with `--host`, a build goes to a full host all the same.
 - `mirako check` says where a build would go now, and why.
 
 ## How it works

@@ -378,7 +378,7 @@ pub fn serve() -> Result<()> {
                         eprintln!("mirako serve: {e:#}");
                         Ok(())
                     }
-                    r => r,
+                    r => r.map(drop),
                 }
             }
             Req::Delete { paths } => {
@@ -453,7 +453,7 @@ pub fn serve() -> Result<()> {
             }
             Req::Gc(req) => send(&out, &Resp::Gc(gc::collect(&req)?)),
             Req::Bye => std::process::exit(0),
-            Req::Usage => send(&out, &Resp::Usage(Usage::measure())),
+            Req::Usage { folder } => send(&out, &Resp::Usage(Usage::measure(Some(&expand_home(&folder))))),
         })();
         if let Err(e) = result {
             eprintln!("mirako serve: {e:#}");

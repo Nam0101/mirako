@@ -7,14 +7,16 @@
 //! cost, and one thread gets through ~4 500 files a second.
 
 use crate::delta;
-use crate::proto::{self, Chunk, DeltaChunk};
+use crate::index;
+use crate::patterns::Matcher;
+use crate::proto::{self, Chunk, DeltaChunk, Entry, Kind};
 use anyhow::{bail, Context, Result};
 use filetime::FileTime;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, LazyLock};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 
 /// Threads writing one-chunk files. Creating and renaming files contends in the kernel: a cold
 /// push of 50 000 small files to APFS took 11.2 s written inline, 6.0 s with 2 writers, 6.3–6.8 s
@@ -102,6 +104,59 @@ fn make_symlink(target: &str, link: &Path, _: bool) -> Result<()> {
     )
 }
 
+/// What the push of a run found here. The pull of that run leaves a file alone that is not as it
+/// was then: the host built with, and sends back, what it was before somebody changed it.
+pub struct Pushed {
+    entries: HashMap<String, Entry>,
+    scope: Matcher,
+    kept: Mutex<BTreeSet<String>>,
+}
+
+impl Pushed {
+    /// `entries`: the scan of what `scope`, the excludes of the upload, leaves.
+    pub fn new(entries: Vec<Entry>, scope: Matcher) -> Self {
+        Pushed {
+            entries: entries.into_iter().map(|e| (e.path.clone(), e)).collect(),
+            scope,
+            kept: Mutex::default(),
+        }
+    }
+
+    /// The files left alone so far, sorted.
+    pub fn kept(&self) -> Vec<String> {
+        self.kept.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Whether `rel`, at `dest` here, is to be left alone. The answer yes holds for the rest of
+    /// the run, whose later frames and connections may bring the file again.
+    fn keep(&self, dest: &Path, rel: &str) -> bool {
+        if self.kept.lock().unwrap().contains(rel) {
+            return true;
+        }
+        let changed = self.changed(dest, rel);
+        if changed {
+            self.kept.lock().unwrap().insert(rel.into());
+        }
+        changed
+    }
+
+    fn changed(&self, dest: &Path, rel: &str) -> bool {
+        let Some(e) = self.entries.get(rel) else {
+            // made here since, unless the upload does not cover it. (A directory may have been there:
+            // the scan lists none. No file replaces it either way.)
+            return self.scope.reaches(rel) && fs::symlink_metadata(dest).is_ok_and(|md| !md.is_dir());
+        };
+        let Ok(now) = fs::symlink_metadata(dest) else { return true };
+        match &e.kind {
+            Kind::Symlink { target } => index::link_target(dest).ok().as_ref() != Some(target),
+            Kind::File if !now.is_file() => true,
+            Kind::File if (now.len(), index::mtime_ns(&now)) == (e.size, e.mtime_ns) => false,
+            // a new mtime alone is no change
+            Kind::File => now.len() != e.size || index::hash_file(dest).ok() != Some(e.hash),
+        }
+    }
+}
+
 struct Inbound {
     file: fs::File,
     tmp: PathBuf,
@@ -120,8 +175,9 @@ pub struct Finished {
     pub ok: bool,
 }
 
-/// What a pool write sends back: the bytes it held against `IN_FLIGHT`, and how it went.
-type Written = (usize, Result<Finished>);
+/// What a pool write sends back: the bytes it held against `IN_FLIGHT`, and how it went (`None`:
+/// the file was left alone, see `Pushed`).
+type Written = (usize, Result<Option<Finished>>);
 
 pub struct Inbox {
     open: HashMap<String, Inbound>,
@@ -129,6 +185,8 @@ pub struct Inbox {
     replace_dirs: bool,
     /// whether the modes on the wire are the sender's own: see `without_modes`
     modes: bool,
+    /// see `keeping`
+    pushed: Option<Arc<Pushed>>,
     tx: mpsc::Sender<Written>,
     rx: mpsc::Receiver<Written>,
     in_flight: usize,
@@ -143,6 +201,7 @@ impl Default for Inbox {
             open: HashMap::new(),
             replace_dirs: false,
             modes: true,
+            pushed: None,
             tx,
             rx,
             in_flight: 0,
@@ -176,25 +235,28 @@ fn install(tmp: &Path, dest: &Path, mode: Option<u32>, mtime_ns: i64, replace_di
 }
 
 /// A file that came in one chunk, on a thread of the pool.
-fn write_whole(dest: &Path, c: Chunk, modes: bool, replace_dir: bool) -> Result<Finished> {
-    let written = (|| -> Result<(u64, [u8; 32], i64)> {
+fn write_whole(dest: &Path, c: Chunk, modes: bool, replace_dir: bool, pushed: Option<&Pushed>) -> Result<Option<Finished>> {
+    let written = (|| -> Result<Option<(u64, [u8; 32], i64)>> {
+        let data = proto::decompress(&c.data)?;
+        if pushed.is_some_and(|p| p.keep(dest, &c.path)) {
+            return Ok(None);
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let data = proto::decompress(&c.data)?;
         let tmp = tmp_path(dest);
         fs::write(&tmp, &data)?;
         let mtime_ns = install(&tmp, dest, modes.then_some(c.mode), c.mtime_ns, replace_dir)?;
-        Ok((data.len() as u64, *blake3::hash(&data).as_bytes(), mtime_ns))
+        Ok(Some((data.len() as u64, *blake3::hash(&data).as_bytes(), mtime_ns)))
     })();
     match written {
-        Ok((size, hash, mtime_ns)) => Ok(Finished {
+        Ok(written) => Ok(written.map(|(size, hash, mtime_ns)| Finished {
             path: c.path,
             size,
             mtime_ns,
             hash,
             ok: true,
-        }),
+        })),
         Err(e) => Err(e.context(format!("writing {}", c.path))),
     }
 }
@@ -213,6 +275,24 @@ impl Inbox {
     /// gets the mode of a new file here instead.
     pub fn without_modes(self) -> Self {
         Inbox { modes: false, ..self }
+    }
+
+    /// For the pull of a run that pushed: what changed here since that push is left alone, and
+    /// comes out of `put`, `delta` and `settle` as if it had never been sent.
+    pub fn keeping(self, pushed: Option<Arc<Pushed>>) -> Self {
+        Inbox { pushed, ..self }
+    }
+
+    /// `Pushed::keep`, and what has come of the file by now is dropped.
+    fn keeps(&mut self, root: &Path, rel: &str) -> Result<bool> {
+        let Some(pushed) = &self.pushed else { return Ok(false) };
+        let keep = pushed.keep(&safe_join(root, rel)?, rel);
+        if keep {
+            if let Some(inb) = self.open.remove(rel) {
+                let _ = fs::remove_file(&inb.tmp);
+            }
+        }
+        Ok(keep)
     }
 
     fn start(&mut self, root: &Path, rel: &str, with_old: bool) -> Result<()> {
@@ -279,6 +359,9 @@ impl Inbox {
             self.spawn_write(dest, c);
             return Ok(None);
         }
+        if !self.open.contains_key(&c.path) && self.keeps(root, &c.path)? {
+            return Ok(None);
+        }
         if c.offset == 0 {
             self.start(root, &c.path, false)?;
         }
@@ -290,6 +373,9 @@ impl Inbox {
         inb.hasher.update(&data);
         std::io::Write::write_all(&mut inb.file, &data)?;
         if c.last {
+            if self.keeps(root, &c.path)? {
+                return Ok(None);
+            }
             return Ok(Some(self.finish(&c.path, c.mode, c.mtime_ns, None)?));
         }
         Ok(None)
@@ -297,19 +383,32 @@ impl Inbox {
 
     pub fn delta(&mut self, root: &Path, c: &DeltaChunk, block: u32) -> Result<Option<Finished>> {
         if !self.open.contains_key(&c.path) {
+            if self.keeps(root, &c.path)? {
+                return Ok(None);
+            }
             self.start(root, &c.path, true)?;
         }
         let inb = self.open.get_mut(&c.path).unwrap();
         let (old, old_size) = inb.old.as_mut().map(|(f, s)| (f, *s)).unwrap();
-        delta::apply(Some(old), old_size, block, &c.ops, &mut inb.file, &mut inb.hasher)?;
+        let applied = delta::apply(Some(old), old_size, block, &c.ops, &mut inb.file, &mut inb.hasher);
+        // the old copy may have been cut short while it was read
+        if (c.last || applied.is_err()) && self.keeps(root, &c.path)? {
+            return Ok(None);
+        }
+        applied?;
         if c.last {
             return Ok(Some(self.finish(&c.path, c.mode, c.mtime_ns, Some(c.hash))?));
         }
         Ok(None)
     }
 
-    pub fn symlink(&mut self, root: &Path, rel: &str, target: &str) -> Result<()> {
-        make_symlink(target, &safe_join(root, rel)?, self.replace_dirs)
+    /// Whether the link was made, and not left alone.
+    pub fn symlink(&mut self, root: &Path, rel: &str, target: &str) -> Result<bool> {
+        if self.keeps(root, rel)? {
+            return Ok(false);
+        }
+        make_symlink(target, &safe_join(root, rel)?, self.replace_dirs)?;
+        Ok(true)
     }
 
     /// Waits for the pool writes and returns the files they finished; the first write that
@@ -331,11 +430,11 @@ impl Inbox {
             self.take_one();
         }
         let tx = self.tx.clone();
-        let (modes, replace_dir) = (self.modes, self.replace_dirs);
+        let (modes, replace_dir, pushed) = (self.modes, self.replace_dirs, self.pushed.clone());
         self.in_flight += cost;
         WRITER_POOL.spawn(move || {
             // the receiver is gone only when the transfer was abandoned
-            let _ = tx.send((cost, write_whole(&dest, c, modes, replace_dir)));
+            let _ = tx.send((cost, write_whole(&dest, c, modes, replace_dir, pushed.as_deref())));
         });
     }
 
@@ -344,7 +443,7 @@ impl Inbox {
         let (cost, r) = self.rx.recv().expect("pool write lost");
         self.in_flight -= cost;
         match r {
-            Ok(f) => self.done.push(f),
+            Ok(f) => self.done.extend(f),
             Err(e) => {
                 self.error.get_or_insert(e);
             }
@@ -639,6 +738,91 @@ mod tests {
         let err = Inbox::default().delta(dir.path(), &c, delta::BLOCK as u32).err().unwrap();
         let msg = format!("{err:#}");
         assert!(msg.contains("old copy of missing.bin missing"), "{msg}");
+    }
+
+    /// `root` with the files `a`, `b` and `built/c`, and an inbox for the pull of a run that pushed
+    /// it but for `built`.
+    fn pushed(root: &Path) -> (Arc<Pushed>, Inbox) {
+        fs::create_dir(root.join("built")).unwrap();
+        let mut entries = Vec::new();
+        for f in ["a", "b", "built/c"] {
+            fs::write(root.join(f), b"v1").unwrap();
+            filetime::set_file_mtime(root.join(f), FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
+            entries.push(Entry {
+                path: f.into(),
+                kind: Kind::File,
+                size: 2,
+                mtime_ns: 1_600_000_000_000_000_000,
+                mode: 0o644,
+                hash: *blake3::hash(b"v1").as_bytes(),
+            });
+        }
+        entries.pop();
+        let pushed = Arc::new(Pushed::new(entries, Matcher::new(&["built".into()]).unwrap()));
+        (pushed.clone(), Inbox::default().keeping(Some(pushed)))
+    }
+
+    #[test]
+    fn a_pull_leaves_alone_what_is_not_as_the_push_found_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (pushed, mut inbox) = pushed(root);
+        // the same size and another mtime: `a` has other content, `b` has not
+        fs::write(root.join("a"), b"me").unwrap();
+        fs::write(root.join("b"), b"v1").unwrap();
+        fs::write(root.join("built/c"), b"me").unwrap();
+        fs::write(root.join("made"), b"me").unwrap();
+        let all = ["a", "b", "built/c", "made", "new"];
+        for f in all {
+            assert!(inbox.put(root, chunk(f, 0, true, b"host", 4)).unwrap().is_none());
+        }
+        let mut written: Vec<String> = inbox.settle().unwrap().into_iter().map(|f| f.path).collect();
+        written.sort();
+        assert_eq!(written, ["b", "built/c", "new"]);
+        assert_eq!(pushed.kept(), ["a", "made"]);
+        for f in all {
+            let want: &[u8] = if ["a", "made"].contains(&f) { b"me" } else { b"host" };
+            assert_eq!(fs::read(root.join(f)).unwrap(), want, "{f}");
+        }
+
+        // what is gone, its directory included, does not come back
+        fs::remove_file(root.join("b")).unwrap();
+        assert!(inbox.put(root, chunk("b", 0, true, b"host", 4)).unwrap().is_none());
+        assert!(inbox.settle().unwrap().is_empty());
+        assert!(!root.join("b").exists());
+        assert!(inbox.put(root, chunk("../b", 0, false, b"host", 9)).is_err());
+    }
+
+    #[test]
+    fn a_file_changed_while_it_arrives_is_left_alone_and_so_is_the_rest_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (pushed, mut inbox) = pushed(root);
+        // whole, in three chunks: changed after the first, which is noticed at the last
+        for (offset, last) in [(0, false), (4, false), (8, true)] {
+            assert!(inbox.put(root, chunk("a", offset, last, b"host", 12)).unwrap().is_none());
+            fs::write(root.join("a"), b"mine").unwrap();
+        }
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"mine");
+
+        // a delta whose old copy is cut short under it: the frame that finds out is not an error
+        let frame = |last| DeltaChunk {
+            path: "b".into(),
+            mode: 0o644,
+            mtime_ns: MTIME,
+            size: 4,
+            hash: [0; 32],
+            ops: vec![proto::Op::Copy { index: 0, count: 1 }],
+            last,
+        };
+        assert!(inbox.delta(root, &frame(false), 2).unwrap().is_none());
+        fs::write(root.join("b"), b"").unwrap();
+        for last in [false, false, true] {
+            assert!(inbox.delta(root, &frame(last), 2).unwrap().is_none());
+        }
+        assert_eq!(fs::read(root.join("b")).unwrap(), b"");
+        assert_eq!(pushed.kept(), ["a", "b"]);
+        assert!(tmp_files(root).is_empty());
     }
 
     #[test]
